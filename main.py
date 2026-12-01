@@ -13,19 +13,21 @@ from curl_cffi import requests as cr
 
 # ===================== KONFIGURACJA =====================
 MODELS = [
-    {"name": "iPhone 13", "query": "iphone 13", "inc": r"\b13\b",
-     "exc": r"pro|mini|max|plus", "price": (1000, 2000)},
-    {"name": "iPhone 14 Pro", "query": "iphone 14 pro", "inc": r"\b14\s*pro\b",
-     "exc": r"max", "price": (2200, 3500)},
-    {"name": "iPhone 15", "query": "iphone 15", "inc": r"\b15\b",
-     "exc": r"pro|plus|max", "price": (2200, 3300)},
-    {"name": "iPhone 15 Pro", "query": "iphone 15 pro", "inc": r"\b15\s*pro\b",
-     "exc": r"max", "price": (3000, 4500)},
+    {"name": "iPhone 13", "query": "iphone 13", "inc": r"(?<!\d)13(?!\d)",
+     "exc": r"\b(pro|mini|max|plus)\b", "price": (500, 850)},
+    {"name": "iPhone 14 Pro", "query": "iphone 14 pro", "inc": r"(?<!\d)14\s*pro\b",
+     "exc": r"\bmax\b", "price": (500, 1100)},
+    {"name": "iPhone 15", "query": "iphone 15", "inc": r"(?<!\d)15(?!\d)",
+     "exc": r"\b(pro|plus|max)\b", "price": (500, 1100)},
+    {"name": "iPhone 15 Pro", "query": "iphone 15 pro", "inc": r"(?<!\d)15\s*pro\b",
+     "exc": r"\bmax\b", "price": (800, 1500)},
 ]
 MIN_STORAGE_GB = 128
 ALLOW_UNKNOWN_STORAGE = True  # brak podanej pamieci w ogloszeniu = przepuszczaj
-BLACKLIST = ["pęknięty", "uszkodzony", "zablokowany", "icloud", "na części",
-             "dawca", "zamiennik", "porysowany", "zbity", "brak face id"]
+BLACKLIST = ["pękni", "uszkodz", "zablokowan", "icloud", "na części", "dawca",
+             "zamiennik", "porysowan", "zbit", "rozbit", "brak face id",
+             "bez face id", "nie działa", "niedziała", "odnowion",
+             "z eksploatacji", "komis", "salon", "raty", "zamiana", "zamienię"]
 TITLE_JUNK = r"\b(etui|case|szkło|folia|pokrowiec|obudowa|kabel|ładowarka|atrapa)\b"
 ENABLE_OLX = True
 ENABLE_VINTED = True
