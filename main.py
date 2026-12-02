@@ -22,7 +22,7 @@ def _env_int(name, default):
 
 
 # ============================ KONFIGURACJA ============================
-DEAL_PCT = 0.80        # cena <= typowa * DEAL_PCT = okazja
+DEAL_PCT = 0.80        # cena <= typowa * DEAL_PCT = okazja (np. 0.85 = min. 15% taniej)
 SUSPECT_PCT = 0.60     # poniżej tego oferta dostaje ⚠️ (ryzyko oszustwa/blokady)
 FLOOR_PCT = 0.45       # poniżej tego = akcesoria/śmieci/oszustwa, ignoruj (można nadpisać per produkt)
 MIN_BATTERY = 80       # minimalna kondycja baterii (%), jeśli podana w ogłoszeniu
@@ -379,28 +379,18 @@ def eff_ref(items, m):
 
 
 def zone(price, ref, m):
-    """deal / suspect / market / above albo None (oferta pomijana)."""
+    """deal / suspect albo None (oferta pomijana)."""
     if price is None or not ref:
         return None
     r = price / ref
     if r < pct(m, "floor"):
         return None
-    if m.get("all"):
-        if r > ALL_MAX_PCT:
-            return None
-        if r <= pct(m, "deal"):
-            return "suspect" if r < pct(m, "suspect") else "deal"
-        return "market" if r <= 1.05 else "above"
     if r > pct(m, "deal"):
         return None
     return "suspect" if r < pct(m, "suspect") else "deal"
 
 
 # ========================= RISK SCORE (tylko OLX) =========================
-# UWAGA: adresy ocen użytkownika poniżej to najlepsze przypuszczenie (OLX nie ma
-# publicznej dokumentacji). Gdy żaden nie zwróci liczby ocen, kryterium (1) jest po
-# prostu pomijane - bot nigdy nie dolicza punktów na podstawie braku danych.
-# Risk score NIGDY nie odrzuca oferty - tylko opisuje ryzyko w powiadomieniu.
 RISK_RATINGS_URLS = [
     "https://www.olx.pl/api/v1/users/{uid}/ratings/",
     "https://www.olx.pl/api/v2/users/{uid}/ratings/",
@@ -443,7 +433,6 @@ _rate_cache = {}
 
 
 def _find_count(obj, ctx=False):
-    """Szuka liczby ocen/opinii w JSON-ie (klucze zawierające rating/review/opinion)."""
     if isinstance(obj, dict):
         for k, v in obj.items():
             kl = str(k).lower()
@@ -498,14 +487,12 @@ def risk_score(it, m, ref, sess):
     text = f"{it.get('title') or ''} {desc}".lower()
     price = it.get("price")
 
-    # (1) konto: 0 ocen ORAZ założone dawniej niż 2 lata temu
     created = it.get("user_created")
     if (it.get("user_id") and created
             and (datetime.now(timezone.utc) - created).days > RISK_OLD_ACCOUNT_DAYS
             and olx_ratings(sess, it["user_id"]) == 0):
         add(20, "brak ocen + stare konto")
 
-    # (2) "nowe" słuchawki / AirPods za podejrzanie niską cenę i bez dowodu zakupu
     audio_hit = False
     title_audio = bool(AUDIO_RE.search(title_l) and not AUDIO_NOT_RE.search(title_l))
     if (m.get("audio") or title_audio) and price is not None \
@@ -516,14 +503,12 @@ def risk_score(it, m, ref, sess):
             flags.append("fake_audio")
             audio_hit = True
 
-    # (3) parametr "Nowe" sprzeczny z opisem lub z ceną (rynek konsol/sprzętu)
     if it.get("state") == "new":
         if USED_RE.search(text):
             add(25, "stan Nowe sprzeczny z opisem (mowa o używanym sprzęcie)")
         if not audio_hit and price and ref and price / ref < RISK_NEW_CHEAP_PCT:
             add(25, f"stan Nowe, a cena {round((1 - price / ref) * 100)}% poniżej rynku")
 
-    # (4) opis jak z AI / szablon marketingowy
     if len(desc) >= 40:
         n = sum(1 for p in GENERIC_RE if p.search(desc))
         if n:
@@ -531,13 +516,11 @@ def risk_score(it, m, ref, sess):
         if len(desc) >= 180 and not re.search(r"\d", desc):
             add(10, "opis jak z AI (długi, bez żadnych konkretów)")
 
-    # (5) wzmianka o wysyłce/przesyłce, ale przesyłka OLX nieaktywna w danych ogłoszenia
     if SHIP_RE.search(text) and it.get("olx_delivery") is False:
         add(20, "brak aktywnej przesyłki OLX mimo opisu")
         if SHIP_ONLY_RE.search(text):
             add(10, "sprzedawca nie przewiduje odbioru osobistego")
 
-    # (6) słowa z miękkiej listy (komis/raty/zamiana...) - dla produktów w trybie "all"
     if m.get("all"):
         hits = soft_hits(it)
         if hits:
@@ -760,41 +743,36 @@ def run_cycle(mem):
                 try:
                     handle_item(mem, sess, enrich, m, ref, ref_n, it, now, fresh_h, counters)
                 except Exception:
-                    trace(f"oferta {it.get('id')} ({m['name']})")
-    mem.cold = False
+                    trace(f"obsługa oferty {it.get('id') if isinstance(it, dict) else '?'}")
     mem.save()
-    log(f"[{datetime.now(TZ):%H:%M:%S}] cykl: pobrano={counters['items']} wysłano={counters['sent']} "
-        f"pamięć={len(mem.list)} t={time.time() - t0:.0f}s")
+    log(f"Cykl zakończony: pobrano {counters['items']}, wysłano {counters['sent']} w {time.time() - t0:.1f}s")
 
 
 def main():
     if not TG_TOKEN or not TG_CHAT:
-        sys.exit("Brak TG_TOKEN / TG_CHAT_ID")
+        err("Brak TG_TOKEN lub TG_CHAT_ID w zmiennych środowiskowych!")
+        sys.exit(1)
     mem = Mem()
-    manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-    if STARTUP_MESSAGE and (LOOP_MINUTES > 0 or manual):
-        ok = tg_send(f"🤖 Bot wystartował - połączenie z Telegramem działa.\n"
-                     f"Produktów: {len(MODELS)} | pamięć: {len(mem.list)} ofert | "
-                     f"tryb: {'pętla ' + str(LOOP_MINUTES) + ' min co ~' + str(INTERVAL_S) + ' s' if LOOP_MINUTES > 0 else 'jeden przebieg'}\n"
-                     f"Oferty: świeże z ostatnich {FRESH_H} h (created_time).", html_mode=False)
-        log("Test Telegrama:", "OK" if ok else "BŁĄD - sprawdź TG_TOKEN / TG_CHAT_ID")
-    end = time.time() + LOOP_MINUTES * 60
-    while True:
+    if STARTUP_MESSAGE:
+        tg_send(f"🤖 Bot uruchomiony ({datetime.now(TZ).strftime('%d.%m.%Y %H:%M')}, "
+                f"pamięć: {len(mem.set)} ofert)")
+    if LOOP_MINUTES > 0:
+        deadline = time.time() + LOOP_MINUTES * 60
+        while time.time() < deadline:
+            try:
+                run_cycle(mem)
+            except Exception:
+                trace("błąd w pętli głównej")
+            rem = deadline - time.time()
+            if rem <= 0:
+                break
+            time.sleep(min(INTERVAL_S, rem))
+    else:
         try:
             run_cycle(mem)
         except Exception:
-            trace("cykl główny")
-            mem.save()
-        if LOOP_MINUTES <= 0 or time.time() + INTERVAL_S + 30 >= end:
-            break
-        time.sleep(max(15, INTERVAL_S + random.uniform(-8, 8)))
-    mem.save()
+            trace("błąd w uruchomieniu")
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except SystemExit:
-        raise
-    except Exception:
-        trace("FATAL")
+    main()
