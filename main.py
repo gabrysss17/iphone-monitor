@@ -3,6 +3,7 @@ import json
 import os
 import random
 import re
+import statistics
 import sys
 import time
 from datetime import datetime, timezone
@@ -11,38 +12,109 @@ from zoneinfo import ZoneInfo
 
 from curl_cffi import requests as cr
 
-# ===================== KONFIGURACJA =====================
-MODELS = [
-    {"name": "iPhone 13", "query": "iphone 13", "inc": r"(?<!\d)13(?!\d)",
-     "exc": r"\b(pro|mini|max|plus)\b", "price": (500, 850)},
-    {"name": "iPhone 14 Pro", "query": "iphone 14 pro", "inc": r"(?<!\d)14\s*pro\b",
-     "exc": r"\bmax\b", "price": (500, 1100)},
-    {"name": "iPhone 15", "query": "iphone 15", "inc": r"(?<!\d)15(?!\d)",
-     "exc": r"\b(pro|plus|max)\b", "price": (500, 1100)},
-    {"name": "iPhone 15 Pro", "query": "iphone 15 pro", "inc": r"(?<!\d)15\s*pro\b",
-     "exc": r"\bmax\b", "price": (800, 1500)},
-]
-MIN_STORAGE_GB = 128
-ALLOW_UNKNOWN_STORAGE = True  # brak podanej pamieci w ogloszeniu = przepuszczaj
-BLACKLIST = ["pękni", "uszkodz", "zablokowan", "icloud", "na części", "dawca",
-             "zamiennik", "porysowan", "zbit", "rozbit", "brak face id",
-             "bez face id", "nie działa", "niedziała", "odnowion",
-             "z eksploatacji", "komis", "salon", "raty", "zamiana", "zamienię"]
-TITLE_JUNK = r"\b(etui|case|szkło|folia|pokrowiec|obudowa|kabel|ładowarka|atrapa)\b"
+# ============================ KONFIGURACJA ============================
+DEAL_PCT = 0.80      # alert, gdy cena <= typowa cena * DEAL_PCT (okazja)
+SUSPECT_PCT = 0.60   # poniżej tego alert dostaje ⚠️ (ryzyko oszustwa/blokady)
+FLOOR_PCT = 0.45     # poniżej tego = akcesoria/śmieci/oszustwa, ignoruj
+MIN_BATTERY = 80     # minimalna kondycja baterii (%), jeśli podana w ogłoszeniu
+ALLOW_UNKNOWN_STORAGE = True   # brak podanej pamięci = przepuszczaj
+AUTO_MEDIAN = True   # typowa cena korygowana medianą z bieżących ofert
+MEDIAN_MIN_SAMPLES = 8
+MAX_AGE_H = 12       # nie alarmuj o ogłoszeniach starszych niż X godzin
 ENABLE_OLX = True
 ENABLE_VINTED = True
-SEEN_MAX = 6000
-# ========================================================
+SEEN_MAX = 8000
+BUDGET_S = 150       # twardy limit czasu jednego przebiegu (sekundy)
+
+# ref = typowa cena wywoławcza na OLX (listopad 2026); alert gdy cena <= ref*DEAL_PCT.
+# gb = minimalna pamięć, bat = filtr baterii, junk = odrzucaj akcesoria po tytule.
+PH = r"i\s?phon|\biph\b|apple"
+NOT_PRO = r"(?<![a-z])(pro|mini|max|plus|promax)(?![a-z])|promax"
+# AirPods: pojedyncze słuchawki, samo etui i typowe słowa z ogłoszeń podróbek
+AIRPODS_BAD = (r"\bmax\b|jedn\w+\s+słuchawk|(?<![a-z])(lewa|prawa|lewy|prawy)(?![a-z])|samo etui|etui ładując"
+               r"|tylko etui|super cena|(?<![a-z])hit(?![a-z])|do iphone ?1[78]|zafoliowan|nieotwier|nieotwar"
+               r"|hurt|replika|kopia|1:1|clone")
+# Switch: konsole po przeróbce (modchip/CFW) i wersje Lite/V1/V2 mają inną cenę
+SWITCH_MOD = (r"cfw|cwf|picofly|przer[óo]b|modchip|mod\s?chip|atmosphere|hwfly|rp2040|tinfoil"
+              r"|(?<![a-z])chip|modowan|(?<![a-z])lite(?![a-z])")
+MODELS = [
+    {"name": "iPhone 13", "query": "iphone 13", "inc": [PH, r"(?<!\d)13(?!\d)"],
+     "exc": NOT_PRO, "ref": 750, "gb": 128, "bat": True, "junk": True},
+    {"name": "iPhone 14", "query": "iphone 14", "inc": [PH, r"(?<!\d)14(?!\d)"],
+     "exc": NOT_PRO, "ref": 900, "gb": 128, "bat": True, "junk": True},
+    {"name": "iPhone 14 Pro", "query": "iphone 14 pro", "inc": [PH, r"(?<!\d)14\s*pro(?![a-z])"],
+     "exc": r"(?<![a-z])max(?![a-z])|promax|pro\s*max", "ref": 1250, "gb": 128, "bat": True, "junk": True},
+    {"name": "iPhone 15", "query": "iphone 15", "inc": [PH, r"(?<!\d)15(?!\d)"],
+     "exc": NOT_PRO, "ref": 1350, "gb": 128, "bat": True, "junk": True},
+    {"name": "iPhone 15 Pro", "query": "iphone 15 pro", "inc": [PH, r"(?<!\d)15\s*pro(?![a-z])"],
+     "exc": r"(?<![a-z])max(?![a-z])|promax|pro\s*max", "ref": 1700, "gb": 128, "bat": True, "junk": True},
+    {"name": "iPhone 16", "query": "iphone 16", "inc": [PH, r"(?<!\d)16(?!\d)"],
+     "exc": NOT_PRO + r"|16\s?e(?![a-z0-9])", "ref": 1900, "gb": 128, "bat": True, "junk": True},
+    {"name": "MacBook Air M1", "query": "macbook air m1", "inc": [r"mac\s?book\s?air", r"\bm1\b"],
+     "exc": r"\bm[234]\b|a1370|201[0-9]|intel|\bi[357]\b|(?<![a-z])pro(?![a-z])",
+     "ref": 1900, "gb": None, "bat": True, "junk": False},
+    {"name": "PlayStation 5", "query": "ps5 konsola", "inc": [r"ps\s?5|playstation\s?5"],
+     "exc": r"(?<![a-z])pro(?![a-z])|portal|ps\s?4", "ref": 2400, "gb": None, "bat": False, "junk": False},
+    {"name": "Xbox Series X", "query": "xbox series x", "inc": [r"series\s?x|xbox\s?x(?![a-z])"],
+     "exc": r"series\s?s(?![a-z])", "ref": 3000, "gb": None, "bat": False, "junk": False},
+    {"name": "Xbox Series S", "query": "xbox series s", "inc": [r"series\s?s(?![a-z])|xbox\s?s(?![a-z])"],
+     "exc": r"series\s?x|xbox\s?one|one\s?s(?![a-z])", "ref": 1500, "gb": None, "bat": False, "junk": False},
+    {"name": "MacBook Air M2", "query": "macbook air m2", "inc": [r"mac\s?book\s?air", r"\bm2\b"],
+     "exc": r"\bm[134]\b|a1370|intel|(?<![a-z])pro(?![a-z])",
+     "ref": 2700, "gb": None, "bat": True, "junk": False},
+    {"name": "iPad 10. gen", "query": "ipad 10 gen",
+     "inc": [r"i\s?pad", r"(?<!\d)10(?!\d)\s*(gen|th)|gen\w*\.?\s*10(?!\d)"],
+     "exc": r"(?<![a-z])(pro|air|mini)(?![a-z])|(?<!\d)[789]\s*(gen|th)|gen\w*\.?\s*[789](?!\d)",
+     "ref": 1150, "gb": None, "bat": True, "junk": True},
+    {"name": "Switch OLED", "query": "nintendo switch oled", "inc": [r"switch", r"oled"],
+     "exc": SWITCH_MOD, "ref": 900, "gb": None, "bat": False, "junk": True},
+    {"name": "AirPods Pro 2", "query": "airpods pro 2",
+     "inc": [r"air\s?pods", r"(?<![a-z])pro(?![a-z])", r"(?<!\d)2(?!\d)|2nd|\bii\b"],
+     "exc": AIRPODS_BAD + r"|(?<!\d)3(?!\d)|pro\s*3|1\s*gen|pro\s*1|2025|2026",
+     "ref": 300, "floor": 0.65, "suspect": 0.72, "median": False,
+     "gb": None, "bat": False, "junk": True},
+    {"name": "AirPods Pro 3", "query": "airpods pro 3",
+     "inc": [r"air\s?pods", r"(?<![a-z])pro(?![a-z])", r"(?<!\d)3(?!\d)|\b3rd"],
+     "exc": AIRPODS_BAD + r"|(?<!\d)2(?!\d)|pro\s*2|(?<!\d)1(?!\d)",
+     "ref": 650, "floor": 0.70, "suspect": 0.75, "median": False,
+     "gb": None, "bat": False, "junk": True},
+]
+
+# Twarda czarna lista (regex, bez rozróżniania wielkości liter) - tytuł + opis.
+BLACKLIST = [
+    r"pękni", r"uszkodz", r"zablokowan", r"icloud", r"na (części|czesci)", r"dawca",
+    r"zamiennik", r"porysowan", r"zbit", r"rozbit", r"(brak|bez) face ?id",
+    r"nie ?dzia[łl]a", r"odnowion", r"z eksploatacji", r"\bkomis", r"\bsalon",
+    r"\braty\b", r"\bzamian", r"\b(zamieni|wymieni)[ęe]", r"sim ?lock",
+]
+# Zwroty, które NIE oznaczają wady (usuwane z tekstu przed sprawdzeniem czarnej listy).
+SAFE = [
+    r"bez (blokad|blokady|icloud|uszkodze|wad|p[ęe]kni|rys|zarysowa|simlock|sim lock)\w*",
+    r"brak (blokad|blokady|uszkodze|pękni|wad|rys)\w*",
+    r"nie(uszkodzon|zablokowan)\w*",
+    r"(clean|czysty|czyste|wolny|odblokowan)\w* ?icloud",
+    r"icloud ?(clean|czysty|wolny|odblokowan|free)\w*",
+]
+JUNK = (r"^\s*(nowe?\s+)?(etui|case|szkło|szkla|folia|pokrowiec|obudowa|kabel|ładowarka|ladowarka"
+        r"|wyświetlacz|wyswietlacz|ekran|bateria|płyta|plyta|słuchawk\w*)\b|\batrapa\b"
+        r"|\b(etui|pokrowiec|szkło|folia|obudowa|case|wyświetlacz|ekran)\b.{0,30}\bdo\b")
+# ======================================================================
 
 SEEN_FILE = Path("seen.json")
 IMPS = ["chrome120", "chrome123", "chrome124", "chrome131"]  # rotacja UA+TLS (spójna)
 TG_TOKEN = os.environ.get("TG_TOKEN")
 TG_CHAT = os.environ.get("TG_CHAT_ID")
 TZ = ZoneInfo("Europe/Warsaw")
-BL = [w.lower() for w in BLACKLIST]
+BL = [re.compile(p, re.I) for p in BLACKLIST]
+SAFE_RE = [re.compile(p, re.I) for p in SAFE]
+JUNK_RE = re.compile(JUNK, re.I)
+BAT_RE = [
+    re.compile(r"(?:bateri\w*|kondycj\w*|\bbat\b\.?|battery|health)[^\d%\n]{0,25}(\d{2,3})\s*%", re.I),
+    re.compile(r"(\d{2,3})\s*%\s*(?:bateri\w*|kondycj\w*|\bbat\b|battery)", re.I),
+]
 
 
-def jitter(a=1.5, b=4.0):
+def jitter(a=1.0, b=2.5):
     time.sleep(random.uniform(a, b))
 
 
@@ -54,21 +126,21 @@ def new_session():
 
 def vinted_refresh(s):
     s.cookies.clear()
-    s.get("https://www.vinted.pl/", timeout=20)
-    jitter(1, 2)
+    s.get("https://www.vinted.pl/", timeout=12)
+    jitter(0.8, 1.5)
 
 
 def get(s, url, refresh=None, **kw):
-    for i in range(4):
+    for i in range(3):
         try:
-            r = s.get(url, timeout=20, **kw)
+            r = s.get(url, timeout=12, **kw)
             if r.status_code == 200:
                 return r
             print(f"[{r.status_code}] {url}", file=sys.stderr)
             if r.status_code in (401, 403) and refresh:
                 refresh(s)
             if r.status_code in (401, 403, 429, 500, 502, 503, 504):
-                time.sleep(3 * 2 ** i + random.random() * 2)
+                time.sleep(2 * 2 ** i + random.random())
                 continue
             return None
         except Exception as e:
@@ -81,49 +153,66 @@ def clean(t):
     return re.sub(r"<[^>]+>", " ", html.unescape(t or ""))
 
 
+def to_ts(v):
+    try:
+        ts = datetime.fromisoformat(v) if isinstance(v, str) else datetime.fromtimestamp(int(v), timezone.utc)
+        return ts if ts.tzinfo else ts.replace(tzinfo=TZ)
+    except Exception:
+        return None
+
+
 def fetch_olx(s, m):
     r = get(s, "https://www.olx.pl/api/v1/offers/", params={
-        "offset": 0, "limit": 40, "query": m["query"],
-        "sort_by": "created_at:desc",
-        "filter_float_price:from": m["price"][0],
-        "filter_float_price:to": m["price"][1],
-    }, headers={"Accept": "application/json", "Referer": "https://www.olx.pl/"})
+        "offset": 0, "limit": 40, "query": m["query"], "sort_by": "created_at:desc"},
+        headers={"Accept": "application/json", "Referer": "https://www.olx.pl/"})
+    if r is None:
+        return None
+    try:
+        data = r.json().get("data", [])
+    except Exception:
+        return None
     out = []
-    if not r:
-        return out
-    for o in r.json().get("data", []):
-        price = next((p["value"].get("value") for p in o.get("params", [])
-                      if p.get("key") == "price"), None)
+    for o in data:
+        price = state = None
+        for p in o.get("params", []):
+            v = p.get("value") or {}
+            if p.get("key") == "price":
+                price = v.get("value")
+            elif p.get("key") == "state":
+                state = v.get("key")
         try:
-            ts = datetime.fromisoformat(o["created_time"])
-        except Exception:
-            ts = None
+            price = float(price)
+        except (TypeError, ValueError):
+            price = None
+        city = ((o.get("location") or {}).get("city") or {}).get("name")
         out.append({"src": "OLX", "id": f"olx:{o['id']}", "title": o.get("title", ""),
-                    "desc": clean(o.get("description")), "price": price,
-                    "url": o.get("url"), "ts": ts})
+                    "desc": clean(o.get("description")), "price": price, "state": state,
+                    "url": o.get("url"), "ts": to_ts(o.get("created_time")), "city": city})
     return out
 
 
 def fetch_vinted(s, m):
     r = get(s, "https://www.vinted.pl/api/v2/catalog/items", refresh=vinted_refresh,
-            params={"search_text": m["query"], "order": "newest_first",
-                    "per_page": 30, "page": 1},
+            params={"search_text": m["query"], "order": "newest_first", "per_page": 30, "page": 1},
             headers={"Accept": "application/json, text/plain, */*",
                      "Referer": "https://www.vinted.pl/catalog"})
+    if r is None:
+        return None
+    try:
+        items = r.json().get("items", [])
+    except Exception:
+        return None
     out = []
-    if not r:
-        return out
-    for it in r.json().get("items", []):
+    for it in items:
         p = it.get("price")
         try:
             price = float(p["amount"] if isinstance(p, dict) else p)
-        except Exception:
+        except (TypeError, ValueError, KeyError):
             price = None
-        t = (it.get("photo") or {}).get("high_resolution", {}).get("timestamp")
-        ts = datetime.fromtimestamp(int(t), timezone.utc) if t else None
+        t = ((it.get("photo") or {}).get("high_resolution") or {}).get("timestamp")
         out.append({"src": "Vinted", "id": f"vinted:{it['id']}", "title": it.get("title", ""),
-                    "desc": "", "price": price, "url": it.get("url"), "ts": ts,
-                    "_vid": it["id"]})
+                    "desc": "", "price": price, "state": None, "url": it.get("url"),
+                    "ts": to_ts(t) if t else None, "city": None, "_vid": it["id"]})
     return out
 
 
@@ -142,35 +231,84 @@ def storage_gb(text):
             for n, u in re.findall(r"(\d+)\s*(gb|tb)\b", text, re.I)]
 
 
-def ok(item, m):
-    title, full = item["title"].lower(), f"{item['title']} {item['desc']}".lower()
-    if any(w in full for w in BL):
-        return False
-    if not re.search(m["inc"], title) or re.search(m["exc"], title):
-        return False
-    if re.search(TITLE_JUNK, title):
-        return False
-    lo, hi = m["price"]
-    if item["price"] is None or not (lo <= item["price"] <= hi):
-        return False
-    vals = storage_gb(item["title"]) or storage_gb(item["desc"])
-    if vals:
-        return max(vals) >= MIN_STORAGE_GB
-    return ALLOW_UNKNOWN_STORAGE
+def battery(text):
+    vals = [int(x) for rx in BAT_RE for x in rx.findall(text) if 50 <= int(x) <= 100]
+    return min(vals) if vals else None
 
 
-def notify(item, model):
-    ts = item["ts"].astimezone(TZ).strftime("%d.%m.%Y %H:%M") if item["ts"] else "?"
-    text = (f"📱 <b>{html.escape(item['title'])}</b>\n"
-            f"💰 {item['price']:.0f} zł\n"
-            f"🏷 {model} | {item['src']}\n"
-            f"🕒 {ts}\n"
-            f"🔗 {item['url']}")
+def passes_text(it, m):
+    title = it["title"]
+    tl = title.lower()
+    full = f"{title} {it['desc']}".lower()
+    for p in SAFE_RE:
+        full = p.sub(" ", full)
+    if any(p.search(full) for p in BL):
+        return False
+    if not all(re.search(p, tl) for p in m["inc"]):
+        return False
+    if m.get("exc") and re.search(m["exc"], tl):
+        return False
+    if m.get("junk") and JUNK_RE.search(tl):
+        return False
+    if it.get("state") == "damaged":
+        return False
+    if m.get("gb"):
+        vals = storage_gb(title) or storage_gb(it["desc"])
+        if vals:
+            if max(vals) < m["gb"]:
+                return False
+        elif not ALLOW_UNKNOWN_STORAGE:
+            return False
+    if m.get("bat"):
+        b = battery(f"{title} {it['desc']}")
+        if b is not None and b < MIN_BATTERY:
+            return False
+    return True
+
+
+def pct(m, key):
+    return m.get(key, {"deal": DEAL_PCT, "floor": FLOOR_PCT, "suspect": SUSPECT_PCT}[key])
+
+
+def eff_ref(items, m):
+    ref = m["ref"]
+    if not AUTO_MEDIAN or m.get("median") is False:
+        return ref
+    ps = [i["price"] for i in items
+          if i["price"] and pct(m, "floor") * ref <= i["price"] <= 2 * ref and passes_text(i, m)]
+    if len(ps) < MEDIAN_MIN_SAMPLES:
+        return ref
+    return min(max(statistics.median(ps), 0.75 * ref), 1.25 * ref)
+
+
+def zone(price, ref, m):
+    if price is None:
+        return None
+    r = price / ref
+    if r < pct(m, "floor") or r > pct(m, "deal"):
+        return None
+    return "suspect" if r < pct(m, "suspect") else "deal"
+
+
+def notify(it, m, ref, z):
+    ts = it["ts"].astimezone(TZ).strftime("%d.%m.%Y %H:%M") if it["ts"] else "?"
+    disc = round((1 - it["price"] / ref) * 100)
+    bat = battery(f"{it['title']} {it['desc']}") if m.get("bat") else None
+    head = "⚠️ PODEJRZANIE TANIO" if z == "suspect" else ("🔥 OKAZJA" if disc >= 35 else "✅ OKAZJA")
+    lines = [f"{head}: <b>{html.escape(it['title'])}</b>",
+             f"💰 <b>{it['price']:.0f} zł</b> (−{disc}% vs typowa ~{round(ref, -1):.0f} zł)",
+             f"🏷 {m['name']} | {it['src']}" + (f" | {html.escape(it['city'])}" if it.get("city") else "")]
+    if bat:
+        lines.append(f"🔋 bateria {bat}%")
+    lines += [f"🕒 {ts}", f"🔗 {it['url']}"]
+    if z == "suspect":
+        lines.append("Sprawdź: IMEI, blokada iCloud/konta, czy sprzęt jest oryginalny.")
+    text = "\n".join(lines)
     for i in range(3):
         try:
             r = cr.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", json={
                 "chat_id": TG_CHAT, "text": text, "parse_mode": "HTML",
-                "disable_web_page_preview": False}, timeout=20)
+                "disable_web_page_preview": False}, timeout=15)
             if r.status_code == 200:
                 return True
             if r.status_code == 429:
@@ -187,52 +325,72 @@ def notify(item, model):
 def main():
     if not TG_TOKEN or not TG_CHAT:
         sys.exit("Brak TG_TOKEN / TG_CHAT_ID")
+    t0 = time.time()
     seeding = not SEEN_FILE.exists()
-    seen_list = json.loads(SEEN_FILE.read_text()) if not seeding else []
+    seen_list = [] if seeding else json.loads(SEEN_FILE.read_text())
     seen = set(seen_list)
     sent = 0
+    now = datetime.now(timezone.utc)
+
+    def mark(i):
+        if i not in seen:
+            seen.add(i)
+            seen_list.append(i)
 
     sources = []
     if ENABLE_OLX:
-        sources.append((new_session(), fetch_olx, None))
+        sources.append(("OLX", new_session(), fetch_olx, None))
     if ENABLE_VINTED:
         vs = new_session()
         try:
             vinted_refresh(vs)
         except Exception as e:
             print(f"[Vinted session ERR] {e}", file=sys.stderr)
-        sources.append((vs, fetch_vinted, vinted_desc))
+        sources.append(("Vinted", vs, fetch_vinted, vinted_desc))
 
-    for sess, fetch, enrich in sources:
-        for m in MODELS:
-            jitter()
-            try:
+    try:
+        for name, sess, fetch, enrich in sources:
+            fails = 0
+            for m in MODELS:
+                if time.time() - t0 > BUDGET_S:
+                    print("Limit czasu - kończę ten przebieg", file=sys.stderr)
+                    break
+                if fails >= 2:
+                    print(f"{name}: 2 błędy z rzędu - pomijam do następnego przebiegu", file=sys.stderr)
+                    break
+                jitter()
                 items = fetch(sess, m)
-            except Exception as e:
-                print(f"[FETCH ERR] {m['name']}: {e}", file=sys.stderr)
-                continue
-            for it in items:
-                if it["id"] in seen:
+                if items is None:
+                    fails += 1
                     continue
-                if seeding:
-                    seen.add(it["id"]); seen_list.append(it["id"])
-                    continue
-                if not ok(it, m):
-                    seen.add(it["id"]); seen_list.append(it["id"])
-                    continue
-                if enrich:
-                    jitter(0.8, 2)
-                    enrich(sess, it)
-                    if not ok(it, m):
-                        seen.add(it["id"]); seen_list.append(it["id"])
+                fails = 0
+                ref = eff_ref(items, m)
+                for it in items:
+                    if it["id"] in seen:
                         continue
-                if notify(it, m["name"]):
-                    sent += 1
-                    seen.add(it["id"]); seen_list.append(it["id"])
-                    time.sleep(0.5)
-
-    SEEN_FILE.write_text(json.dumps(seen_list[-SEEN_MAX:]))
-    print(f"seeding={seeding} sent={sent} seen={len(seen_list)}")
+                    if seeding or not passes_text(it, m):
+                        mark(it["id"])
+                        continue
+                    if it["ts"] and (now - it["ts"]).total_seconds() > MAX_AGE_H * 3600:
+                        mark(it["id"])
+                        continue
+                    z = zone(it["price"], ref, m)
+                    if not z:
+                        mark(it["id"])
+                        continue
+                    if enrich:
+                        jitter(0.6, 1.5)
+                        enrich(sess, it)
+                        if not passes_text(it, m):
+                            mark(it["id"])
+                            continue
+                    if notify(it, m, ref, z):
+                        sent += 1
+                        mark(it["id"])
+                        time.sleep(0.5)
+    finally:
+        SEEN_FILE.write_text(json.dumps(seen_list[-SEEN_MAX:]))
+    print(f"seeding={seeding} sent={sent} seen={len(seen_list)} t={time.time() - t0:.0f}s")
 
 
 if __name__ == "__main__":
