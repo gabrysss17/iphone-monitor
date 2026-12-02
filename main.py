@@ -185,9 +185,18 @@ def fetch_olx(s, m):
         except (TypeError, ValueError):
             price = None
         city = ((o.get("location") or {}).get("city") or {}).get("name")
+        rock = (o.get("delivery") or {}).get("rock")
+        courier = (o.get("contact") or {}).get("courier")
+        if isinstance(rock, dict):
+            dlv = bool(rock.get("active"))      # przesyłka OLX aktywna?
+        elif isinstance(courier, bool):
+            dlv = courier
+        else:
+            dlv = None                          # brak danych - nie punktujemy
         out.append({"src": "OLX", "id": f"olx:{o['id']}", "title": o.get("title", ""),
                     "desc": clean(o.get("description")), "price": price, "state": state,
-                    "url": o.get("url"), "ts": to_ts(o.get("created_time")), "city": city})
+                    "url": o.get("url"), "ts": to_ts(o.get("created_time")), "city": city,
+                    "user_id": (o.get("user") or {}).get("id"), "olx_delivery": dlv})
     return out
 
 
@@ -290,6 +299,117 @@ def zone(price, ref, m):
     return "suspect" if r < pct(m, "suspect") else "deal"
 
 
+# ========================= RISK SCORE (tylko OLX) =========================
+# UWAGA: adresy ocen użytkownika poniżej to najlepsze przypuszczenie (OLX nie ma
+# publicznej dokumentacji). Gdy żaden nie zwróci liczby ocen, kryterium (1) jest po
+# prostu pomijane - bot nigdy nie dolicza punktów na podstawie braku danych.
+RISK_RATINGS_URLS = [
+    "https://www.olx.pl/api/v1/users/{uid}/ratings/",
+    "https://www.olx.pl/api/v2/users/{uid}/ratings/",
+    "https://www.olx.pl/api/v1/users/{uid}/",
+]
+RISK_NEW_CHEAP_PCT = 0.65   # "Nowe" + cena poniżej 65% typowej = podejrzane
+RISK_LEVELS = ((45, "🔴 wysokie"), (20, "🟡 średnie"), (0, "🟢 niskie"))
+USED_RE = re.compile(
+    r"(?<!nie)u[żz]ywan|po u[żz]ytkowaniu|[śs]lady u[żz]ytkowania|drugiej r[ęe]ki|wykorzystywan"
+    r"|eksploatowan|zarysowan|ma \d+ (miesi|lat|rok)|kondycj\w* bateri|bateria \d{2}", re.I)
+SHIP_RE = re.compile(r"wysy[łl]k|wy[śs]l[ęe]|kurier|paczkomat|inpost|\bdpd\b|\bdhl\b|przesy[łl]k|dostaw", re.I)
+SHIP_ONLY_RE = re.compile(
+    r"(tylko|wy[łl][ąa]cznie)\s+(wysy[łl]k|kurier|przesy[łl]k)|bez odbioru|brak odbioru|nie odbieram"
+    r"|odbi[óo]r\w*\s+osobist\w*\s+(nie|brak|niemo[żz]liw)|nie ma (mo[żz]liwo[śs]ci )?odbioru", re.I)
+GENERIC_RE = [re.compile(p, re.I) for p in (
+    r"dzia[łl]a bezproblemowo", r"w pe[łl]ni sprawn\w+ i gotow", r"gotow\w+ do (dalszego )?(u[żz]ytkowania|gry|pracy|u[żz]ytku)",
+    r"zapewnia (bardzo )?(dobr|wysok|doskona|intensywn)\w*", r"(idealn|doskona[łl]|[śs]wietn)\w+ (wyb[óo]r|rozwi[ąa]zanie|opcj|propozycj)",
+    r"doskonale sprawdzi si", r"oferuj\w* (na sprzeda[żz]|do sprzeda[żz]y)", r"zapraszam do (kontaktu|zakupu|zapoznania)",
+    r"nie wahaj si", r"serdecznie zapraszam", r"z przyjemno[śs]ci[ąa]", r"cieszy[ćc] si[ęe]", r"wysok\w+ jako[śs][ćc]",
+    r"intensywne kol", r"niezawodn", r"(urz[ąa]dzenie|sprz[ęe]t) (by[łl]o |jest )?(wykorzystywan|u[żz]ywan)\w* sporadycznie",
+    r"gwarantuj\w+", r"pe[łl]n\w+ funkcjonalno[śs]",
+)]
+_rate_cache = {}
+
+
+def _find_count(obj, ctx=False):
+    """Szuka liczby ocen/opinii w JSON-ie (klucze zawierające rating/review/opinion)."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            kl = str(k).lower()
+            c = ctx or any(w in kl for w in ("rating", "review", "opinion"))
+            if c and isinstance(v, int) and not isinstance(v, bool) and any(
+                    w in kl for w in ("count", "total", "number", "num")):
+                return v
+            if c and isinstance(v, list) and kl in ("ratings", "reviews", "opinions"):
+                return len(v)
+            r = _find_count(v, c)
+            if r is not None:
+                return r
+    elif isinstance(obj, list):
+        for v in obj:
+            r = _find_count(v, ctx)
+            if r is not None:
+                return r
+    return None
+
+
+def olx_ratings(s, uid):
+    if uid in _rate_cache:
+        return _rate_cache[uid]
+    n = None
+    for u in RISK_RATINGS_URLS:
+        try:
+            r = s.get(u.format(uid=uid), timeout=8,
+                      headers={"Accept": "application/json", "Referer": "https://www.olx.pl/"})
+            if r.status_code == 200:
+                n = _find_count(r.json())
+                if n is not None:
+                    break
+        except Exception:
+            pass
+    _rate_cache[uid] = n
+    return n
+
+
+def risk_score(it, m, ref, sess):
+    """Zwraca {'score': 0-100, 'level': str, 'why': [powody]} dla ofert OLX, inaczej None."""
+    if it["src"] != "OLX":
+        return None
+    pts, why = 0, []
+
+    def add(p, txt):
+        nonlocal pts
+        pts += p
+        why.append(f"+{p} {txt}")
+
+    desc = it["desc"] or ""
+    text = f"{it['title']} {desc}".lower()
+    # (1) konto bez ocen
+    if it.get("user_id") and olx_ratings(sess, it["user_id"]) == 0:
+        add(20, "konto sprzedającego bez żadnej oceny")
+    # (2) „Nowe” sprzeczne z opisem lub z ceną
+    if it.get("state") == "new":
+        if USED_RE.search(text):
+            add(25, "parametr „Nowe”, ale opis wskazuje na używany sprzęt")
+        if it["price"] and it["price"] / ref < RISK_NEW_CHEAP_PCT:
+            add(25, f"„Nowe” przy cenie {round((1 - it['price'] / ref) * 100)}% poniżej rynku")
+    # (3) ogólnikowy opis (szablonowe frazy / brak konkretów)
+    if len(desc) >= 40:
+        hits = sum(1 for p in GENERIC_RE if p.search(desc))
+        if hits >= 3:
+            add(25, f"ogólnikowy opis jak z AI ({hits} fraz-szablonów)")
+        elif hits == 2:
+            add(12, "częściowo szablonowy opis (2 frazy)")
+        if len(desc) >= 180 and not re.search(r"\d", desc):
+            add(10, "długi opis bez żadnych konkretów (liczb, dat, numerów)")
+    # (4) wysyłka bez aktywnej przesyłki OLX
+    if SHIP_RE.search(text) and it.get("olx_delivery") is False:
+        add(20, "wzmianka o wysyłce, ale brak aktywnej przesyłki OLX")
+        if SHIP_ONLY_RE.search(text):
+            add(10, "sprzedawca nie przewiduje odbioru osobistego")
+    score = min(pts, 100)
+    level = next(lbl for th, lbl in RISK_LEVELS if score >= th)
+    return {"score": score, "level": level, "why": why}
+# ==========================================================================
+
+
 def notify(it, m, ref, z):
     ts = it["ts"].astimezone(TZ).strftime("%d.%m.%Y %H:%M") if it["ts"] else "?"
     disc = round((1 - it["price"] / ref) * 100)
@@ -300,6 +420,10 @@ def notify(it, m, ref, z):
              f"🏷 {m['name']} | {it['src']}" + (f" | {html.escape(it['city'])}" if it.get("city") else "")]
     if bat:
         lines.append(f"🔋 bateria {bat}%")
+    rk = it.get("risk")
+    if rk:
+        lines.append(f"🛡 Ryzyko: <b>{rk['score']}/100</b> ({rk['level']})")
+        lines += [f"  • {html.escape(w)}" for w in rk["why"]]
     lines += [f"🕒 {ts}", f"🔗 {it['url']}"]
     if z == "suspect":
         lines.append("Sprawdź: IMEI, blokada iCloud/konta, czy sprzęt jest oryginalny.")
@@ -384,6 +508,10 @@ def main():
                         if not passes_text(it, m):
                             mark(it["id"])
                             continue
+                    try:
+                        it["risk"] = risk_score(it, m, ref, sess)
+                    except Exception as e:
+                        print(f"[RISK ERR] {e}", file=sys.stderr)
                     if notify(it, m, ref, z):
                         sent += 1
                         mark(it["id"])
