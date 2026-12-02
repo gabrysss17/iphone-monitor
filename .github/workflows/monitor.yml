@@ -2,7 +2,7 @@ name: monitor
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "13 */2 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -12,7 +12,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -26,10 +26,13 @@ jobs:
           path: seen.json
           key: seen-${{ github.run_id }}
           restore-keys: seen-
-      - run: python main.py
+      - name: Bot (pętla ok. 5,5 h, sprawdza co ~60 s)
+        run: python -u main.py
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          LOOP_MINUTES: "330"
+          INTERVAL_S: "60"
       - name: Zapisz pamięć
         if: always()
         uses: actions/cache/save@v4
