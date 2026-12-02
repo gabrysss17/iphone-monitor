@@ -22,14 +22,13 @@ def _env_int(name, default):
 
 
 # ============================ KONFIGURACJA ============================
-DEAL_PCT = 0.80        # cena <= typowa * DEAL_PCT = okazja (np. 0.85 = min. 15% taniej)
+DEAL_PCT = 0.80        # cena <= typowa * DEAL_PCT = okazja (min. 20% taniej)
 SUSPECT_PCT = 0.60     # poniżej tego oferta dostaje ⚠️ (ryzyko oszustwa/blokady)
 FLOOR_PCT = 0.45       # poniżej tego = akcesoria/śmieci/oszustwa, ignoruj (można nadpisać per produkt)
 MIN_BATTERY = 80       # minimalna kondycja baterii (%), jeśli podana w ogłoszeniu
 ALLOW_UNKNOWN_STORAGE = True   # brak podanej pamięci = przepuszczaj
 AUTO_MEDIAN = True     # typowa cena korygowana medianą z bieżących ofert
 MEDIAN_MIN_SAMPLES = 8
-ALL_MAX_PCT = 2.0      # tryb "all": pomijaj tylko absurdalnie drogie (> 2x typowa) oferty
 FRESH_H = 4            # wysyłaj oferty dodane (created_time) w ostatnich X godzinach
 FIRST_RUN_FRESH_H = 2  # j.w., ale gdy bot nie ma pamięci (pierwszy start): mniej wiadomości naraz
 MAX_SEND_PER_CYCLE = 25   # nadmiar zostaje na następny cykl (nic nie ginie)
@@ -45,17 +44,11 @@ SESSION_TTL_S = 1200   # co ile odnawiać sesję HTTP
 COOLDOWN_S = {"OLX": 120, "Vinted": 1800}    # pauza źródła po 2 błędach z rzędu
 STARTUP_MESSAGE = True  # testowa wiadomość na Telegramie przy starcie (pętla lub ręczne uruchomienie)
 
-# ref = typowa cena wywoławcza (używana jako punkt odniesienia; bot koryguje ją medianą z bieżących ofert).
-# all = True  -> wysyłaj WSZYSTKIE świeże oferty z informacją o cenie (okazje, cena rynkowa, powyżej rynku).
-# all = False -> wysyłaj tylko okazje (cena <= ref * DEAL_PCT).
-# ref_up = o ile mediana może podnieść typową cenę (1.6 = do +60%, na wypadek skoku cen konsol).
 PH = r"i\s?phon|\biph\b|apple"
 NOT_PRO = r"(?<![a-z])(pro|mini|max|plus|promax)(?![a-z])|promax"
-# AirPods: pojedyncze słuchawki, samo etui i typowe słowa z ogłoszeń podróbek
 AIRPODS_BAD = (r"\bmax\b|jedn\w+\s+słuchawk|(?<![a-z])(lewa|prawa|lewy|prawy)(?![a-z])|samo etui|etui ładując"
                r"|tylko etui|super cena|(?<![a-z])hit(?![a-z])|do iphone ?1[78]|zafoliowan|nieotwier|nieotwar"
                r"|hurt|replika|kopia|1:1|clone")
-# Switch: konsole po przeróbce (modchip/CFW) i wersje Lite mają inną cenę
 SWITCH_MOD = (r"cfw|cwf|picofly|przer[óo]b|modchip|mod\s?chip|atmosphere|hwfly|rp2040|tinfoil"
               r"|(?<![a-z])chip|modowan|(?<![a-z])lite(?![a-z])")
 MODELS = [
@@ -81,18 +74,18 @@ MODELS = [
      "inc": [r"i\s?pad", r"(?<!\d)10(?!\d)\s*(gen|th)|gen\w*\.?\s*10(?!\d)"],
      "exc": r"(?<![a-z])(pro|air|mini)(?![a-z])|(?<!\d)[789]\s*(gen|th)|gen\w*\.?\s*[789](?!\d)",
      "ref": 1150, "gb": None, "bat": True, "junk": True},
-    # --- konsole: tryb "all" (wszystkie świeże oferty z informacją o cenie) ---
+    # --- konsole: tylko realne okazje (<= 80% ref, bez windowania ceny w górę) ---
     {"name": "Switch OLED", "query": "nintendo switch oled", "inc": [r"switch", r"oled"],
-     "exc": SWITCH_MOD, "ref": 900, "floor": 0.35, "ref_up": 1.6, "all": True,
+     "exc": SWITCH_MOD, "ref": 900, "floor": 0.35, "ref_up": 1.0, "all": False,
      "gb": None, "bat": False, "junk": True},
     {"name": "PlayStation 5", "query": "ps5 konsola", "inc": [r"ps\s?5|playstation\s?5"],
-     "exc": r"(?<![a-z])pro(?![a-z])|portal|ps\s?4", "ref": 2400, "floor": 0.35, "ref_up": 1.6, "all": True,
+     "exc": r"(?<![a-z])pro(?![a-z])|portal|ps\s?4", "ref": 2400, "floor": 0.35, "ref_up": 1.0, "all": False,
      "gb": None, "bat": False, "junk": False},
     {"name": "Xbox Series X", "query": "xbox series x", "inc": [r"series\s?x|xbox\s?x(?![a-z])"],
-     "exc": r"series\s?s(?![a-z])", "ref": 3000, "floor": 0.35, "ref_up": 1.6, "all": True,
+     "exc": r"series\s?s(?![a-z])", "ref": 3000, "floor": 0.35, "ref_up": 1.0, "all": False,
      "gb": None, "bat": False, "junk": False},
     {"name": "Xbox Series S", "query": "xbox series s", "inc": [r"series\s?s(?![a-z])|xbox\s?s(?![a-z])"],
-     "exc": r"series\s?x|xbox\s?one|one\s?s(?![a-z])", "ref": 1500, "floor": 0.35, "ref_up": 1.6, "all": True,
+     "exc": r"series\s?x|xbox\s?one|one\s?s(?![a-z])", "ref": 1400, "floor": 0.35, "ref_up": 1.0, "all": False,
      "gb": None, "bat": False, "junk": False},
     # --- słuchawki: filtr na podróbki ---
     {"name": "AirPods Pro 2", "query": "airpods pro 2",
@@ -107,18 +100,15 @@ MODELS = [
      "gb": None, "bat": False, "junk": True},
 ]
 
-# Twarda czarna lista (regex, bez rozróżniania wielkości liter) - tytuł + opis. ZAWSZE odrzuca.
 BLACKLIST_HARD = [
     r"pękni", r"uszkodz", r"zablokowan", r"icloud", r"na (części|czesci)", r"dawca",
     r"zamiennik", r"porysowan", r"zbit", r"rozbit", r"(brak|bez) face ?id",
     r"nie ?dzia[łl]a", r"sim ?lock",
 ]
-# Miękka lista: dla produktów z all=True NIE odrzuca, tylko dodaje punkty ryzyka i uwagę.
 BLACKLIST_SOFT = {
     "odnowiony": r"odnowion", "z eksploatacji": r"z eksploatacji", "komis": r"\bkomis",
     "salon": r"\bsalon", "raty": r"\braty\b", "zamiana": r"\bzamian|\b(zamieni|wymieni)[ęe]",
 }
-# Zwroty, które NIE oznaczają wady (usuwane z tekstu przed sprawdzeniem czarnej listy).
 SAFE = [
     r"bez (blokad|blokady|icloud|uszkodze|wad|p[ęe]kni|rys|zarysowa|simlock|sim lock)\w*",
     r"brak (blokad|blokady|uszkodze|pękni|wad|rys)\w*",
@@ -132,7 +122,7 @@ JUNK = (r"^\s*(nowe?\s+)?(etui|case|szkło|szkla|folia|pokrowiec|obudowa|kabel|�
 # ======================================================================
 
 SEEN_FILE = Path("seen.json")
-IMPS = ["chrome120", "chrome123", "chrome124", "chrome131"]  # rotacja UA+TLS (spójna)
+IMPS = ["chrome120", "chrome123", "chrome124", "chrome131"]
 TG_TOKEN = os.environ.get("TG_TOKEN")
 TG_CHAT = os.environ.get("TG_CHAT_ID")
 TZ = ZoneInfo("Europe/Warsaw")
@@ -156,7 +146,6 @@ def err(msg):
 
 
 def trace(ctx):
-    """Wypisuje kontekst i pełny traceback bieżącego wyjątku (nigdy nie przerywa programu)."""
     err(f"[EXC] {ctx}")
     traceback.print_exc()
     sys.stderr.flush()
@@ -250,12 +239,11 @@ def fetch_olx(s, m):
             rock = (o.get("delivery") or {}).get("rock")
             courier = (o.get("contact") or {}).get("courier")
             if isinstance(rock, dict):
-                dlv = bool(rock.get("active"))      # przesyłka OLX aktywna?
+                dlv = bool(rock.get("active"))
             elif isinstance(courier, bool):
                 dlv = courier
             else:
-                dlv = None                          # brak danych - nie punktujemy
-            # ŚWIEŻOŚĆ: tylko created_time (pierwotne dodanie), NIE last_refresh_time / pushup_time
+                dlv = None
             created = to_ts(o.get("created_time"))
             user = o.get("user") or {}
             out.append({"src": "OLX", "id": f"olx:{o['id']}", "title": o.get("title") or "",
@@ -379,13 +367,11 @@ def eff_ref(items, m):
 
 
 def zone(price, ref, m):
-    """deal / suspect albo None (oferta pomijana)."""
+    """Zwraca tylko 'deal' lub 'suspect' (min. 20% taniej), inaczej None."""
     if price is None or not ref:
         return None
     r = price / ref
-    if r < pct(m, "floor"):
-        return None
-    if r > pct(m, "deal"):
+    if r < pct(m, "floor") or r > pct(m, "deal"):
         return None
     return "suspect" if r < pct(m, "suspect") else "deal"
 
@@ -396,11 +382,11 @@ RISK_RATINGS_URLS = [
     "https://www.olx.pl/api/v2/users/{uid}/ratings/",
     "https://www.olx.pl/api/v1/users/{uid}/",
 ]
-RISK_OLD_ACCOUNT_DAYS = 730   # "stare konto" = założone dawniej niż 2 lata temu
-RISK_AUDIO_PRICE_MAX = 650    # "nowe" słuchawki/AirPods taniej niż tyle = podejrzane
-RISK_NEW_CHEAP_PCT = 0.65     # stan "Nowe" + cena poniżej 65% typowej = podejrzane
+RISK_OLD_ACCOUNT_DAYS = 730
+RISK_AUDIO_PRICE_MAX = 650
+RISK_NEW_CHEAP_PCT = 0.65
 RISK_LEVELS = ((45, "🔴 wysokie"), (20, "🟡 średnie"), (0, "🟢 niskie"))
-AI_POINTS = {1: 5, 2: 15, 3: 25}   # punkty za liczbę wykrytych fraz-szablonów
+AI_POINTS = {1: 5, 2: 15, 3: 25}
 
 USED_RE = re.compile(
     r"(?<!nie)u[żz]ywan|po u[żz]ytkowaniu|[śs]lady u[żz]ytkowania|drugiej r[ęe]ki|wykorzystywan"
@@ -472,7 +458,6 @@ def olx_ratings(s, uid):
 
 
 def risk_score(it, m, ref, sess):
-    """Zwraca {'score': 0-100, 'level': str, 'why': [powody], 'flags': [...]} dla OLX, inaczej None."""
     if it.get("src") != "OLX":
         return None
     pts, why, flags = 0, [], []
@@ -534,7 +519,6 @@ def risk_score(it, m, ref, sess):
 
 # ============================ TELEGRAM ============================
 def tg_send(text, html_mode=True):
-    """Wysyła wiadomość. Nigdy nie rzuca wyjątku. Przy błędzie HTML ponawia jako zwykły tekst."""
     url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
     for i in range(3):
         try:
@@ -569,8 +553,6 @@ def build_message(it, m, ref, z, now):
     heads = {
         "suspect": "⚠️ PODEJRZANIE TANIO",
         "deal": "🔥 OKAZJA" if diff <= -35 else "✅ OKAZJA",
-        "market": "📊 CENA RYNKOWA",
-        "above": "📈 POWYŻEJ RYNKU",
     }
     ts = it.get("ts")
     when = ts.astimezone(TZ).strftime("%d.%m.%Y %H:%M") if ts else "brak daty"
@@ -660,7 +642,7 @@ def handle_item(mem, sess, enrich, m, ref, ref_n, it, now, fresh_h, counters):
     if not passes_text(it, m):
         mem.mark(iid)
         return
-    ts = it.get("ts")   # created_time (pierwotne dodanie); brak daty = nie blokuj
+    ts = it.get("ts")
     if ts and (now - ts).total_seconds() > fresh_h * 3600:
         mem.mark(iid)
         return
@@ -669,7 +651,7 @@ def handle_item(mem, sess, enrich, m, ref, ref_n, it, now, fresh_h, counters):
         mem.mark(iid)
         return
     if counters["sent"] >= MAX_SEND_PER_CYCLE:
-        return   # nie oznaczamy jako widziane - zostanie wysłane w następnym cyklu
+        return
     if enrich:
         jitter(0.4, 1.0)
         enrich(sess, it)
