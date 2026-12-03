@@ -7,6 +7,7 @@ import statistics
 import sys
 import time
 import traceback
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -22,13 +23,17 @@ def _env_int(name, default):
 
 
 # ============================ KONFIGURACJA ============================
-DEAL_PCT = 0.80        # cena <= typowa * DEAL_PCT = okazja (min. 20% taniej)
+MIN_DISCOUNT_PCT = 15  # oferta musi być min. tyle % TANIEJ niż mediana rynku; inaczej odrzucana
+BIG_DISCOUNT_PCT = 25  # od tej zniżki: 🔥 DUŻA OKAZJA (możliwy błąd cenowy)
+DEAL_PCT = 1 - MIN_DISCOUNT_PCT / 100   # cena <= mediana * DEAL_PCT
 SUSPECT_PCT = 0.60     # poniżej tego oferta dostaje ⚠️ (ryzyko oszustwa/blokady)
 FLOOR_PCT = 0.45       # poniżej tego = akcesoria/śmieci/oszustwa, ignoruj (można nadpisać per produkt)
 MIN_BATTERY = 80       # minimalna kondycja baterii (%), jeśli podana w ogłoszeniu
 ALLOW_UNKNOWN_STORAGE = True   # brak podanej pamięci = przepuszczaj
 AUTO_MEDIAN = True     # typowa cena korygowana medianą z bieżących ofert
-MEDIAN_MIN_SAMPLES = 8
+MEDIAN_MIN_SAMPLES = 8   # min. liczba porównywalnych ofert do policzenia mediany; mniej = oferta pomijana
+MEDIAN_CLAMP = (0.6, 1.8)   # mediana poza tym przedziałem (względem ref) jest przycinana (ochrona przed śmieciami)
+POOL_MAX = 300         # ile ostatnich cen na produkt pamięta mediana (zachowane między cyklami pętli)
 FRESH_H = 4            # wysyłaj oferty dodane (created_time) w ostatnich X godzinach
 FIRST_RUN_FRESH_H = 2  # j.w., ale gdy bot nie ma pamięci (pierwszy start): mniej wiadomości naraz
 MAX_SEND_PER_CYCLE = 25   # nadmiar zostaje na następny cykl (nic nie ginie)
@@ -44,11 +49,17 @@ SESSION_TTL_S = 1200   # co ile odnawiać sesję HTTP
 COOLDOWN_S = {"OLX": 120, "Vinted": 1800}    # pauza źródła po 2 błędach z rzędu
 STARTUP_MESSAGE = True  # testowa wiadomość na Telegramie przy starcie (pętla lub ręczne uruchomienie)
 
+# ref = typowa cena wywoławcza: służy tylko jako zakres bezpieczeństwa mediany (MEDIAN_CLAMP) i filtr śmieci (floor).
+# Cena odniesienia to MEDIANA bieżących ofert (okno ostatnich POOL_MAX cen). Za mało ofert = oferta pomijana.
+# static_ok = True -> przy braku mediany wolno użyć stałej ceny ref (np. AirPods, gdzie podróbki psują medianę).
+# soft_ok   = True -> słowa z miękkiej listy (komis, raty...) nie odrzucają oferty, tylko dodają punkty ryzyka.
 PH = r"i\s?phon|\biph\b|apple"
 NOT_PRO = r"(?<![a-z])(pro|mini|max|plus|promax)(?![a-z])|promax"
+# AirPods: pojedyncze słuchawki, samo etui i typowe słowa z ogłoszeń podróbek
 AIRPODS_BAD = (r"\bmax\b|jedn\w+\s+słuchawk|(?<![a-z])(lewa|prawa|lewy|prawy)(?![a-z])|samo etui|etui ładując"
                r"|tylko etui|super cena|(?<![a-z])hit(?![a-z])|do iphone ?1[78]|zafoliowan|nieotwier|nieotwar"
                r"|hurt|replika|kopia|1:1|clone")
+# Switch: konsole po przeróbce (modchip/CFW) i wersje Lite mają inną cenę
 SWITCH_MOD = (r"cfw|cwf|picofly|przer[óo]b|modchip|mod\s?chip|atmosphere|hwfly|rp2040|tinfoil"
               r"|(?<![a-z])chip|modowan|(?<![a-z])lite(?![a-z])")
 MODELS = [
@@ -74,41 +85,44 @@ MODELS = [
      "inc": [r"i\s?pad", r"(?<!\d)10(?!\d)\s*(gen|th)|gen\w*\.?\s*10(?!\d)"],
      "exc": r"(?<![a-z])(pro|air|mini)(?![a-z])|(?<!\d)[789]\s*(gen|th)|gen\w*\.?\s*[789](?!\d)",
      "ref": 1150, "gb": None, "bat": True, "junk": True},
-    # --- konsole: tylko realne okazje (<= 80% ref, bez windowania ceny w górę) ---
+    # --- konsole: miękka lista słów nie odrzuca, ale oferta nadal musi być wyraźnie poniżej mediany ---
     {"name": "Switch OLED", "query": "nintendo switch oled", "inc": [r"switch", r"oled"],
-     "exc": SWITCH_MOD, "ref": 900, "floor": 0.35, "ref_up": 1.0, "all": False,
+     "exc": SWITCH_MOD, "ref": 900, "floor": 0.35, "soft_ok": True,
      "gb": None, "bat": False, "junk": True},
     {"name": "PlayStation 5", "query": "ps5 konsola", "inc": [r"ps\s?5|playstation\s?5"],
-     "exc": r"(?<![a-z])pro(?![a-z])|portal|ps\s?4", "ref": 2400, "floor": 0.35, "ref_up": 1.0, "all": False,
+     "exc": r"(?<![a-z])pro(?![a-z])|portal|ps\s?4", "ref": 2400, "floor": 0.35, "soft_ok": True,
      "gb": None, "bat": False, "junk": False},
     {"name": "Xbox Series X", "query": "xbox series x", "inc": [r"series\s?x|xbox\s?x(?![a-z])"],
-     "exc": r"series\s?s(?![a-z])", "ref": 3000, "floor": 0.35, "ref_up": 1.0, "all": False,
+     "exc": r"series\s?s(?![a-z])", "ref": 3000, "floor": 0.35, "soft_ok": True,
      "gb": None, "bat": False, "junk": False},
     {"name": "Xbox Series S", "query": "xbox series s", "inc": [r"series\s?s(?![a-z])|xbox\s?s(?![a-z])"],
-     "exc": r"series\s?x|xbox\s?one|one\s?s(?![a-z])", "ref": 1400, "floor": 0.35, "ref_up": 1.0, "all": False,
+     "exc": r"series\s?x|xbox\s?one|one\s?s(?![a-z])", "ref": 1500, "floor": 0.35, "soft_ok": True,
      "gb": None, "bat": False, "junk": False},
     # --- słuchawki: filtr na podróbki ---
     {"name": "AirPods Pro 2", "query": "airpods pro 2",
      "inc": [r"air\s?pods", r"(?<![a-z])pro(?![a-z])", r"(?<!\d)2(?!\d)|2nd|\bii\b"],
      "exc": AIRPODS_BAD + r"|(?<!\d)3(?!\d)|pro\s*3|1\s*gen|pro\s*1|2025|2026",
-     "ref": 300, "floor": 0.65, "suspect": 0.72, "median": False, "audio": True,
+     "ref": 300, "floor": 0.65, "suspect": 0.72, "median": False, "static_ok": True, "audio": True,
      "gb": None, "bat": False, "junk": True},
     {"name": "AirPods Pro 3", "query": "airpods pro 3",
      "inc": [r"air\s?pods", r"(?<![a-z])pro(?![a-z])", r"(?<!\d)3(?!\d)|\b3rd"],
      "exc": AIRPODS_BAD + r"|(?<!\d)2(?!\d)|pro\s*2|(?<!\d)1(?!\d)",
-     "ref": 650, "floor": 0.70, "suspect": 0.75, "median": False, "audio": True,
+     "ref": 650, "floor": 0.70, "suspect": 0.75, "median": False, "static_ok": True, "audio": True,
      "gb": None, "bat": False, "junk": True},
 ]
 
+# Twarda czarna lista (regex, bez rozróżniania wielkości liter) - tytuł + opis. ZAWSZE odrzuca.
 BLACKLIST_HARD = [
     r"pękni", r"uszkodz", r"zablokowan", r"icloud", r"na (części|czesci)", r"dawca",
     r"zamiennik", r"porysowan", r"zbit", r"rozbit", r"(brak|bez) face ?id",
     r"nie ?dzia[łl]a", r"sim ?lock",
 ]
+# Miękka lista: dla produktów z soft_ok=True NIE odrzuca, tylko dodaje punkty ryzyka i uwagę.
 BLACKLIST_SOFT = {
     "odnowiony": r"odnowion", "z eksploatacji": r"z eksploatacji", "komis": r"\bkomis",
     "salon": r"\bsalon", "raty": r"\braty\b", "zamiana": r"\bzamian|\b(zamieni|wymieni)[ęe]",
 }
+# Zwroty, które NIE oznaczają wady (usuwane z tekstu przed sprawdzeniem czarnej listy).
 SAFE = [
     r"bez (blokad|blokady|icloud|uszkodze|wad|p[ęe]kni|rys|zarysowa|simlock|sim lock)\w*",
     r"brak (blokad|blokady|uszkodze|pękni|wad|rys)\w*",
@@ -121,8 +135,14 @@ JUNK = (r"^\s*(nowe?\s+)?(etui|case|szkło|szkla|folia|pokrowiec|obudowa|kabel|�
         r"|\b(etui|pokrowiec|szkło|folia|obudowa|case|wyświetlacz|ekran)\b.{0,30}\bdo\b")
 # ======================================================================
 
+# Ustawienia zmieniane z menu Telegrama (zapisywane w seen.json, więc przeżywają restart pętli).
+SETTINGS = {"paused": False, "min_discount": MIN_DISCOUNT_PCT, "fresh_h": FRESH_H,
+            "disabled": [], "risk_hide": 0, "olx": ENABLE_OLX, "vinted": ENABLE_VINTED}
+STATS = {"started": time.time(), "cycles": 0, "last_cycle": None, "last_dur": 0, "last_items": 0,
+         "sent_total": 0, "no_ref": [], "last_error": "", "recent": deque(maxlen=30)}
+
 SEEN_FILE = Path("seen.json")
-IMPS = ["chrome120", "chrome123", "chrome124", "chrome131"]
+IMPS = ["chrome120", "chrome123", "chrome124", "chrome131"]  # rotacja UA+TLS (spójna)
 TG_TOKEN = os.environ.get("TG_TOKEN")
 TG_CHAT = os.environ.get("TG_CHAT_ID")
 TZ = ZoneInfo("Europe/Warsaw")
@@ -146,9 +166,14 @@ def err(msg):
 
 
 def trace(ctx):
+    """Wypisuje kontekst i pełny traceback bieżącego wyjątku (nigdy nie przerywa programu)."""
     err(f"[EXC] {ctx}")
     traceback.print_exc()
     sys.stderr.flush()
+    try:
+        STATS["last_error"] = f"{datetime.now(TZ):%H:%M} {ctx}: {sys.exc_info()[1]}"
+    except Exception:
+        pass
 
 
 def jitter(a=0.4, b=1.2):
@@ -239,11 +264,12 @@ def fetch_olx(s, m):
             rock = (o.get("delivery") or {}).get("rock")
             courier = (o.get("contact") or {}).get("courier")
             if isinstance(rock, dict):
-                dlv = bool(rock.get("active"))
+                dlv = bool(rock.get("active"))      # przesyłka OLX aktywna?
             elif isinstance(courier, bool):
                 dlv = courier
             else:
-                dlv = None
+                dlv = None                          # brak danych - nie punktujemy
+            # ŚWIEŻOŚĆ: tylko created_time (pierwotne dodanie), NIE last_refresh_time / pushup_time
             created = to_ts(o.get("created_time"))
             user = o.get("user") or {}
             out.append({"src": "OLX", "id": f"olx:{o['id']}", "title": o.get("title") or "",
@@ -325,7 +351,7 @@ def passes_text(it, m):
     full = _full_text(it)
     if any(p.search(full) for p in HARD_RE):
         return False
-    if not m.get("all") and any(rx.search(full) for _, rx in SOFT_RE):
+    if not m.get("soft_ok") and any(rx.search(full) for _, rx in SOFT_RE):
         return False
     if not all(re.search(p, tl) for p in m["inc"]):
         return False
@@ -353,40 +379,55 @@ def pct(m, key):
     return m.get(key, {"deal": DEAL_PCT, "floor": FLOOR_PCT, "suspect": SUSPECT_PCT}[key])
 
 
-def eff_ref(items, m):
-    """Zwraca (typowa cena, liczba ofert użytych do mediany; 0 = cena stała z konfiguracji)."""
-    ref = m["ref"]
-    if not AUTO_MEDIAN or m.get("median") is False:
-        return ref, 0
-    ps = [i["price"] for i in items
-          if i.get("price") and pct(m, "floor") * ref <= i["price"] <= 2.5 * ref and passes_text(i, m)]
-    if len(ps) < MEDIAN_MIN_SAMPLES:
-        return ref, 0
-    med = statistics.median(ps)
-    return min(max(med, 0.75 * ref), m.get("ref_up", 1.0) * ref), len(ps)
+POOL = {}   # (źródło, produkt) -> {id oferty: cena}; pamięć cen rynkowych między cyklami
+
+
+def market_ref(m, src, items):
+    """Zwraca (cena odniesienia, liczba ofert w medianie, 'mediana'|'stała') albo None, gdy brak danych."""
+    ref0 = m["ref"]
+    pool = POOL.setdefault((src, m["name"]), {})
+    lo, hi = pct(m, "floor") * ref0, 2.5 * ref0
+    for i in items:
+        p = i.get("price")
+        if p and lo <= p <= hi and passes_text(i, m):
+            pool[i["id"]] = p
+    while len(pool) > POOL_MAX:
+        pool.pop(next(iter(pool)))
+    if AUTO_MEDIAN and m.get("median") is not False and len(pool) >= MEDIAN_MIN_SAMPLES:
+        med = statistics.median(pool.values())
+        return min(max(med, MEDIAN_CLAMP[0] * ref0), MEDIAN_CLAMP[1] * ref0), len(pool), "mediana"
+    if m.get("static_ok"):
+        return ref0, 0, "stała"
+    return None
 
 
 def zone(price, ref, m):
-    """Zwraca tylko 'deal' lub 'suspect' (min. 20% taniej), inaczej None."""
-    if price is None or not ref:
+    """big / deal / suspect albo None. Ceny rynkowe i zawyżone => None (oferta odrzucona)."""
+    if price is None or not ref or ref <= 0:
         return None
     r = price / ref
     if r < pct(m, "floor") or r > pct(m, "deal"):
         return None
-    return "suspect" if r < pct(m, "suspect") else "deal"
+    if r < pct(m, "suspect"):
+        return "suspect"
+    return "big" if r <= 1 - BIG_DISCOUNT_PCT / 100 else "deal"
 
 
 # ========================= RISK SCORE (tylko OLX) =========================
+# UWAGA: adresy ocen użytkownika poniżej to najlepsze przypuszczenie (OLX nie ma
+# publicznej dokumentacji). Gdy żaden nie zwróci liczby ocen, kryterium (1) jest po
+# prostu pomijane - bot nigdy nie dolicza punktów na podstawie braku danych.
+# Risk score NIGDY nie odrzuca oferty - tylko opisuje ryzyko w powiadomieniu.
 RISK_RATINGS_URLS = [
     "https://www.olx.pl/api/v1/users/{uid}/ratings/",
     "https://www.olx.pl/api/v2/users/{uid}/ratings/",
     "https://www.olx.pl/api/v1/users/{uid}/",
 ]
-RISK_OLD_ACCOUNT_DAYS = 730
-RISK_AUDIO_PRICE_MAX = 650
-RISK_NEW_CHEAP_PCT = 0.65
+RISK_OLD_ACCOUNT_DAYS = 730   # "stare konto" = założone dawniej niż 2 lata temu
+RISK_AUDIO_PRICE_MAX = 650    # "nowe" słuchawki/AirPods taniej niż tyle = podejrzane
+RISK_NEW_CHEAP_PCT = 0.65     # stan "Nowe" + cena poniżej 65% typowej = podejrzane
 RISK_LEVELS = ((45, "🔴 wysokie"), (20, "🟡 średnie"), (0, "🟢 niskie"))
-AI_POINTS = {1: 5, 2: 15, 3: 25}
+AI_POINTS = {1: 5, 2: 15, 3: 25}   # punkty za liczbę wykrytych fraz-szablonów
 
 USED_RE = re.compile(
     r"(?<!nie)u[żz]ywan|po u[żz]ytkowaniu|[śs]lady u[żz]ytkowania|drugiej r[ęe]ki|wykorzystywan"
@@ -419,6 +460,7 @@ _rate_cache = {}
 
 
 def _find_count(obj, ctx=False):
+    """Szuka liczby ocen/opinii w JSON-ie (klucze zawierające rating/review/opinion)."""
     if isinstance(obj, dict):
         for k, v in obj.items():
             kl = str(k).lower()
@@ -458,6 +500,7 @@ def olx_ratings(s, uid):
 
 
 def risk_score(it, m, ref, sess):
+    """Zwraca {'score': 0-100, 'level': str, 'why': [powody], 'flags': [...]} dla OLX, inaczej None."""
     if it.get("src") != "OLX":
         return None
     pts, why, flags = 0, [], []
@@ -472,12 +515,14 @@ def risk_score(it, m, ref, sess):
     text = f"{it.get('title') or ''} {desc}".lower()
     price = it.get("price")
 
+    # (1) konto: 0 ocen ORAZ założone dawniej niż 2 lata temu
     created = it.get("user_created")
     if (it.get("user_id") and created
             and (datetime.now(timezone.utc) - created).days > RISK_OLD_ACCOUNT_DAYS
             and olx_ratings(sess, it["user_id"]) == 0):
         add(20, "brak ocen + stare konto")
 
+    # (2) "nowe" słuchawki / AirPods za podejrzanie niską cenę i bez dowodu zakupu
     audio_hit = False
     title_audio = bool(AUDIO_RE.search(title_l) and not AUDIO_NOT_RE.search(title_l))
     if (m.get("audio") or title_audio) and price is not None \
@@ -488,12 +533,14 @@ def risk_score(it, m, ref, sess):
             flags.append("fake_audio")
             audio_hit = True
 
+    # (3) parametr "Nowe" sprzeczny z opisem lub z ceną (rynek konsol/sprzętu)
     if it.get("state") == "new":
         if USED_RE.search(text):
             add(25, "stan Nowe sprzeczny z opisem (mowa o używanym sprzęcie)")
         if not audio_hit and price and ref and price / ref < RISK_NEW_CHEAP_PCT:
             add(25, f"stan Nowe, a cena {round((1 - price / ref) * 100)}% poniżej rynku")
 
+    # (4) opis jak z AI / szablon marketingowy
     if len(desc) >= 40:
         n = sum(1 for p in GENERIC_RE if p.search(desc))
         if n:
@@ -501,12 +548,14 @@ def risk_score(it, m, ref, sess):
         if len(desc) >= 180 and not re.search(r"\d", desc):
             add(10, "opis jak z AI (długi, bez żadnych konkretów)")
 
+    # (5) wzmianka o wysyłce/przesyłce, ale przesyłka OLX nieaktywna w danych ogłoszenia
     if SHIP_RE.search(text) and it.get("olx_delivery") is False:
         add(20, "brak aktywnej przesyłki OLX mimo opisu")
         if SHIP_ONLY_RE.search(text):
             add(10, "sprzedawca nie przewiduje odbioru osobistego")
 
-    if m.get("all"):
+    # (6) słowa z miękkiej listy (komis/raty/zamiana...) - dla produktów z soft_ok
+    if m.get("soft_ok"):
         hits = soft_hits(it)
         if hits:
             add(10, f"w opisie: {', '.join(hits)} (możliwy sklep lub pośrednik)")
@@ -519,6 +568,7 @@ def risk_score(it, m, ref, sess):
 
 # ============================ TELEGRAM ============================
 def tg_send(text, html_mode=True):
+    """Wysyła wiadomość. Nigdy nie rzuca wyjątku. Przy błędzie HTML ponawia jako zwykły tekst."""
     url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
     for i in range(3):
         try:
@@ -552,13 +602,14 @@ def build_message(it, m, ref, z, now):
     diff = round((price / ref - 1) * 100)
     heads = {
         "suspect": "⚠️ PODEJRZANIE TANIO",
-        "deal": "🔥 OKAZJA" if diff <= -35 else "✅ OKAZJA",
+        "big": "🔥 DUŻA OKAZJA (możliwy błąd cenowy)",
+        "deal": "✅ OKAZJA",
     }
     ts = it.get("ts")
     when = ts.astimezone(TZ).strftime("%d.%m.%Y %H:%M") if ts else "brak daty"
-    median_note = f", mediana z {it['ref_n']} ofert" if it.get("ref_n") else ""
+    basis = f"mediana z {it['ref_n']} ofert" if it.get("ref_kind") == "mediana" else "typowa cena (stała)"
     lines = [f"{heads.get(z, '📌 OFERTA')}: <b>{html.escape(it.get('title') or '')}</b>",
-             f"💰 <b>{price:.0f} zł</b> ({diff:+d}% vs typowa ~{round(ref, -1):.0f} zł{median_note})",
+             f"💰 <b>{price:.0f} zł</b> ({diff:+d}% vs {basis} ~{round(ref, -1):.0f} zł)",
              f"🏷 {m['name']} | {it.get('src')}" + (f" | {html.escape(it['city'])}" if it.get("city") else "")]
     state = {"new": "Nowe", "used": "Używane"}.get(it.get("state"))
     if state:
@@ -592,13 +643,40 @@ def notify(it, m, ref, z, now):
 
 
 # ============================ PAMIĘĆ ============================
+def apply_settings():
+    global DEAL_PCT
+    DEAL_PCT = 1 - SETTINGS["min_discount"] / 100
+
+
+def load_settings(d):
+    """Wczytuje ustawienia z pamięci, ignorując wartości nieprawidłowe."""
+    if not isinstance(d, dict):
+        return
+    for k in ("paused", "olx", "vinted"):
+        if isinstance(d.get(k), bool):
+            SETTINGS[k] = d[k]
+    for k, lo, hi in (("min_discount", 5, 60), ("fresh_h", 1, 24), ("risk_hide", 0, 100)):
+        v = d.get(k)
+        if isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi:
+            SETTINGS[k] = v
+    if isinstance(d.get("disabled"), list):
+        names = {m["name"] for m in MODELS}
+        SETTINGS["disabled"] = [n for n in d["disabled"] if n in names]
+    apply_settings()
+
+
 class Mem:
     def __init__(self):
         self.cold = not SEEN_FILE.exists()
         self.list = []
         if not self.cold:
             try:
-                self.list = json.loads(SEEN_FILE.read_text())
+                data = json.loads(SEEN_FILE.read_text())
+                if isinstance(data, dict):      # nowy format: {"seen": [...], "settings": {...}}
+                    self.list = list(data.get("seen") or [])
+                    load_settings(data.get("settings"))
+                else:                           # stary format: sama lista
+                    self.list = list(data)
             except Exception:
                 trace("odczyt seen.json (zaczynam od pustej pamięci)")
                 self.cold, self.list = True, []
@@ -612,7 +690,7 @@ class Mem:
 
     def save(self):
         try:
-            SEEN_FILE.write_text(json.dumps(self.list[-SEEN_MAX:]))
+            SEEN_FILE.write_text(json.dumps({"seen": self.list[-SEEN_MAX:], "settings": SETTINGS}))
         except Exception:
             trace("zapis seen.json")
 
@@ -635,14 +713,15 @@ def get_session(name):
     return s
 
 
-def handle_item(mem, sess, enrich, m, ref, ref_n, it, now, fresh_h, counters):
+def handle_item(mem, sess, enrich, m, mref, it, now, fresh_h, counters, replay=False):
+    ref, ref_n, kind = mref
     iid = it["id"]
-    if iid in mem.set:
+    if iid in mem.set and not replay:
         return
     if not passes_text(it, m):
         mem.mark(iid)
         return
-    ts = it.get("ts")
+    ts = it.get("ts")   # created_time (pierwotne dodanie); brak daty = nie blokuj
     if ts and (now - ts).total_seconds() > fresh_h * 3600:
         mem.mark(iid)
         return
@@ -651,7 +730,7 @@ def handle_item(mem, sess, enrich, m, ref, ref_n, it, now, fresh_h, counters):
         mem.mark(iid)
         return
     if counters["sent"] >= MAX_SEND_PER_CYCLE:
-        return
+        return   # nie oznaczamy jako widziane - zostanie wysłane w następnym cyklu
     if enrich:
         jitter(0.4, 1.0)
         enrich(sess, it)
@@ -663,10 +742,24 @@ def handle_item(mem, sess, enrich, m, ref, ref_n, it, now, fresh_h, counters):
     except Exception:
         trace(f"risk_score dla {iid}")
         it["risk"] = None
-    it["ref_n"] = ref_n
+    it["ref_n"], it["ref_kind"] = ref_n, kind
+    hide = SETTINGS.get("risk_hide", 0)      # opcjonalny filtr z menu (domyślnie wyłączony)
+    if hide and it.get("risk") and it["risk"]["score"] >= hide:
+        mem.mark(iid)
+        counters["hidden"] = counters.get("hidden", 0) + 1
+        return
     if notify(it, m, ref, z, now):
         counters["sent"] += 1
         mem.mark(iid)
+        try:
+            STATS["sent_total"] += 1
+            STATS["recent"].append({
+                "title": it.get("title") or "", "price": float(it["price"]), "url": it.get("url") or "",
+                "diff": round((it["price"] / ref - 1) * 100), "model": m["name"],
+                "risk": it["risk"]["score"] if it.get("risk") else None,
+                "when": datetime.now(TZ).strftime("%H:%M")})
+        except Exception:
+            trace("zapis historii okazji")
         time.sleep(SEND_PAUSE_S)
         return
     n = mem.tg_fails.get(iid, 0) + 1
@@ -676,15 +769,16 @@ def handle_item(mem, sess, enrich, m, ref, ref_n, it, now, fresh_h, counters):
         mem.mark(iid)
 
 
-def run_cycle(mem):
+def run_cycle(mem, replay_h=None, manual=False):
+    """Jeden cykl pobierania. replay_h = sprawdź ponownie świeże oferty z X h (ignoruje pamięć)."""
     t0 = time.time()
     now = datetime.now(timezone.utc)
-    fresh_h = FIRST_RUN_FRESH_H if mem.cold else FRESH_H
-    counters = {"sent": 0, "items": 0}
+    fresh_h = replay_h or (FIRST_RUN_FRESH_H if mem.cold else SETTINGS["fresh_h"])
+    counters = {"sent": 0, "items": 0, "no_ref": [], "hidden": 0}
     sources = []
-    if ENABLE_OLX:
+    if SETTINGS["olx"]:
         sources.append(("OLX", fetch_olx, None))
-    if ENABLE_VINTED:
+    if SETTINGS["vinted"]:
         sources.append(("Vinted", fetch_vinted, vinted_desc))
     for name, fetch, enrich in sources:
         if time.time() < COOL.get(name, 0):
@@ -696,6 +790,8 @@ def run_cycle(mem):
             continue
         fails = 0
         for m in MODELS:
+            if m["name"] in SETTINGS["disabled"]:
+                continue
             if time.time() - t0 > CYCLE_BUDGET_S:
                 err("Limit czasu cyklu - reszta w następnym")
                 break
@@ -717,44 +813,412 @@ def run_cycle(mem):
             fails = 0
             counters["items"] += len(items)
             try:
-                ref, ref_n = eff_ref(items, m)
+                mref = market_ref(m, name, items)
             except Exception:
                 trace(f"mediana {m['name']}")
-                ref, ref_n = m["ref"], 0
+                mref = None
+            if mref is None:
+                # brak danych o cenie rynkowej: pomijamy (oferty NIE są oznaczane jako widziane)
+                counters["no_ref"].append(f"{m['name']}")
+                continue
             for it in items:
                 try:
-                    handle_item(mem, sess, enrich, m, ref, ref_n, it, now, fresh_h, counters)
+                    handle_item(mem, sess, enrich, m, mref, it, now, fresh_h, counters, replay=bool(replay_h))
                 except Exception:
-                    trace(f"obsługa oferty {it.get('id') if isinstance(it, dict) else '?'}")
+                    trace(f"oferta {it.get('id')} ({m['name']})")
+    mem.cold = False
     mem.save()
-    log(f"Cykl zakończony: pobrano {counters['items']}, wysłano {counters['sent']} w {time.time() - t0:.1f}s")
+    STATS.update(cycles=STATS["cycles"] + 1, last_cycle=time.time(), last_dur=time.time() - t0,
+                 last_items=counters["items"], no_ref=sorted(set(counters["no_ref"])))
+    skipped = f" | bez mediany (pominięto): {', '.join(sorted(set(counters['no_ref'])))}" if counters["no_ref"] else ""
+    log(f"[{datetime.now(TZ):%H:%M:%S}] cykl{' (ręczny)' if manual else ''}: pobrano={counters['items']} "
+        f"wysłano={counters['sent']} pamięć={len(mem.list)} t={time.time() - t0:.0f}s{skipped}")
+    return counters
+
+
+# ============================ MENU TELEGRAM ============================
+# Menu działa w trybie pętli (LOOP_MINUTES > 0): bot nasłuchuje komend między cyklami.
+# Reaguje WYŁĄCZNIE na czat o ID z TG_CHAT_ID (obcy użytkownicy są ignorowani).
+BOT_COMMANDS = [("menu", "Menu bota"), ("status", "Status bota"), ("szukaj", "Szukaj ofert teraz"),
+                ("ostatnie", "Ostatnie okazje"), ("pauza", "Wstrzymaj skanowanie"), ("wznow", "Wznów skanowanie")]
+DISCOUNT_OPTIONS = (10, 15, 20, 25, 30, 40)
+FRESH_OPTIONS = (1, 2, 4, 8, 12)
+RISK_OPTIONS = (0, 45, 70)
+UPD_OFFSET = [None]
+
+
+def tg_api(method, payload, timeout=15):
+    """Wywołanie Bot API. Zwraca słownik odpowiedzi (także przy błędzie HTTP) albo None przy wyjątku sieci."""
+    try:
+        r = cr.post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=payload, timeout=timeout)
+        if r.status_code == 200:
+            return r.json()
+        err(f"[TG {method} {r.status_code}] {r.text[:200]}")
+        try:
+            return r.json()
+        except Exception:
+            return {"ok": False, "description": r.text[:100]}
+    except Exception:
+        trace(f"Telegram {method}")
+        return None
+
+
+def btn(text, data):
+    return {"text": text, "callback_data": data}
+
+
+def kb_rows(*rows):
+    return {"inline_keyboard": [list(r) for r in rows]}
+
+
+KB_BACK = kb_rows([btn("⬅️ Menu", "m")])
+
+
+def send_menu(text, kb=None):
+    payload = {"chat_id": TG_CHAT, "text": text[:4000], "parse_mode": "HTML", "disable_web_page_preview": True}
+    if kb:
+        payload["reply_markup"] = kb
+    return tg_api("sendMessage", payload)
+
+
+def fmt_dur(sec):
+    sec = max(0, int(sec))
+    if sec < 60:
+        return f"{sec} s"
+    if sec < 3600:
+        return f"{sec // 60} min"
+    return f"{sec // 3600} h {sec % 3600 // 60} min"
+
+
+def risk_label(v):
+    return "bez filtra" if not v else f"ukryj ≥{v}"
+
+
+def menu_view():
+    s = SETTINGS
+    text = ("🤖 <b>FlipFox - menu</b>\n"
+            + ("⏸ <b>PAUZA</b> - skanowanie wstrzymane\n" if s["paused"] else "▶️ skanowanie aktywne\n")
+            + f"💰 min. zniżka {s['min_discount']}% | 🕒 świeżość {s['fresh_h']} h")
+    kb = kb_rows(
+        [btn("📊 Status", "st"), btn("🔎 Szukaj teraz", "go")],
+        [btn("📋 Ostatnie okazje", "last"), btn("♻️ Świeże z 2 h", "re")],
+        [btn(f"💰 Min. zniżka: {s['min_discount']}%", "disc"), btn(f"🕒 Świeżość: {s['fresh_h']} h", "frs")],
+        [btn("📦 Produkty", "prod"), btn(f"🛡 Ryzyko: {risk_label(s['risk_hide'])}", "risk")],
+        [btn("▶️ Wznów" if s["paused"] else "⏸ Pauza", "resume" if s["paused"] else "pause"), btn("🌐 Źródła", "src")],
+        [btn("🏓 Test połączenia", "ping"), btn("❌ Zamknij", "close")],
+    )
+    return text, kb
+
+
+def status_view(mem):
+    t, s = time.time(), SETTINGS
+
+    def src(name, key):
+        if not s[key]:
+            return f"{name} ⛔ wył."
+        left = COOL.get(name, 0) - t
+        return f"{name} ⏳ pauza {fmt_dur(left)}" if left > 0 else f"{name} ✅"
+
+    active = sum(1 for m in MODELS if m["name"] not in s["disabled"])
+    lines = ["📊 <b>Status bota</b>",
+             f"⏱ działa: {fmt_dur(t - STATS['started'])} | cykli: {STATS['cycles']}"]
+    if STATS["last_cycle"]:
+        lines.append(f"🔁 ostatni cykl: {fmt_dur(t - STATS['last_cycle'])} temu "
+                     f"(trwał {STATS['last_dur']:.0f} s, pobrano {STATS['last_items']} ofert)")
+    else:
+        lines.append("🔁 ostatni cykl: jeszcze nie było")
+    lines += [f"📤 okazji wysłanych od startu: {STATS['sent_total']}",
+              f"🧠 pamięć: {len(mem.list)} ofert",
+              "🌐 " + " | ".join([src("OLX", "olx"), src("Vinted", "vinted")]),
+              f"⚙️ min. zniżka {s['min_discount']}% | świeżość {s['fresh_h']} h | produkty {active}/{len(MODELS)} "
+              f"| ryzyko: {risk_label(s['risk_hide'])}"]
+    if s["paused"]:
+        lines.append("⏸ <b>PAUZA</b> - skanowanie wstrzymane")
+    if STATS["no_ref"]:
+        lines.append("🧮 bez mediany (pomijane): " + html.escape(", ".join(STATS["no_ref"])))
+    if STATS["last_error"]:
+        lines.append("⚠️ ostatni błąd: " + html.escape(STATS["last_error"][:200]))
+    return "\n".join(lines), kb_rows([btn("🔄 Odśwież", "st"), btn("⬅️ Menu", "m")])
+
+
+def last_view():
+    rec = list(STATS["recent"])[-10:][::-1]
+    if not rec:
+        return "📋 Brak okazji wysłanych od startu bota.", KB_BACK
+    lines = ["📋 <b>Ostatnie okazje</b> (od najnowszej)"]
+    for r in rec:
+        risk = f"{r['risk']}/100" if r["risk"] is not None else "n/d"
+        lines.append(f"• {r['when']} <b>{r['price']:.0f} zł</b> ({r['diff']:+d}%) {html.escape(r['title'][:45])} "
+                     f"| ryzyko {risk}\n  {html.escape(r['url'])}")
+    return "\n".join(lines), KB_BACK
+
+
+def choice_view(title, options, current, prefix, fmt):
+    rows, row = [], []
+    for v in options:
+        row.append(btn(("✅ " if v == current else "") + fmt(v), f"{prefix}:{v}"))
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([btn("⬅️ Menu", "m")])
+    return title, kb_rows(*rows)
+
+
+def disc_view():
+    return choice_view(f"💰 <b>Minimalna zniżka</b> względem mediany rynku (teraz {SETTINGS['min_discount']}%).\n"
+                       "Droższe oferty są pomijane.", DISCOUNT_OPTIONS, SETTINGS["min_discount"], "d", lambda v: f"{v}%")
+
+
+def fresh_view():
+    return choice_view(f"🕒 <b>Świeżość ofert</b> (teraz {SETTINGS['fresh_h']} h od created_time).\n"
+                       "Starsze oferty są pomijane.", FRESH_OPTIONS, SETTINGS["fresh_h"], "f", lambda v: f"{v} h")
+
+
+def risk_view():
+    return choice_view("🛡 <b>Filtr ryzyka</b>: ukrywa oferty z risk_score od podanej wartości.\n"
+                       "Domyślnie wyłączony - wszystkie oferty są pokazywane z oceną ryzyka.",
+                       RISK_OPTIONS, SETTINGS["risk_hide"], "r", lambda v: "bez filtra" if not v else f"ukryj ≥{v}")
+
+
+def prod_view():
+    rows, row = [], []
+    for i, m in enumerate(MODELS):
+        on = m["name"] not in SETTINGS["disabled"]
+        row.append(btn(("✅ " if on else "⛔ ") + m["name"], f"p:{i}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([btn("✅ Włącz wszystkie", "p:all"), btn("⬅️ Menu", "m")])
+    return "📦 <b>Produkty</b> - kliknij, aby włączyć/wyłączyć:", kb_rows(*rows)
+
+
+def src_view():
+    s = SETTINGS
+    return ("🌐 <b>Źródła ofert</b>:",
+            kb_rows([btn(("✅ " if s["olx"] else "⛔ ") + "OLX", "s:olx"),
+                     btn(("✅ " if s["vinted"] else "⛔ ") + "Vinted", "s:vinted")],
+                    [btn("⬅️ Menu", "m")]))
+
+
+def do_action(mem, data):
+    """Zmienia ustawienia / zwraca widok (tekst, klawiatura) dla przycisku."""
+    s = SETTINGS
+    try:
+        if data == "st":
+            return status_view(mem)
+        if data == "last":
+            return last_view()
+        if data == "disc":
+            return disc_view()
+        if data.startswith("d:") and int(data[2:]) in DISCOUNT_OPTIONS:
+            s["min_discount"] = int(data[2:])
+            apply_settings()
+            mem.save()
+            return disc_view()
+        if data == "frs":
+            return fresh_view()
+        if data.startswith("f:") and int(data[2:]) in FRESH_OPTIONS:
+            s["fresh_h"] = int(data[2:])
+            mem.save()
+            return fresh_view()
+        if data == "risk":
+            return risk_view()
+        if data.startswith("r:") and int(data[2:]) in RISK_OPTIONS:
+            s["risk_hide"] = int(data[2:])
+            mem.save()
+            return risk_view()
+        if data == "prod":
+            return prod_view()
+        if data == "p:all":
+            s["disabled"] = []
+            mem.save()
+            return prod_view()
+        if data.startswith("p:"):
+            name = MODELS[int(data[2:])]["name"]
+            s["disabled"] = [n for n in s["disabled"] if n != name] if name in s["disabled"] else s["disabled"] + [name]
+            mem.save()
+            return prod_view()
+        if data == "src":
+            return src_view()
+        if data in ("s:olx", "s:vinted"):
+            s[data[2:]] = not s[data[2:]]
+            mem.save()
+            return src_view()
+        if data in ("pause", "resume"):
+            s["paused"] = data == "pause"
+            mem.save()
+    except (ValueError, IndexError):
+        trace(f"nieprawidłowy przycisk {data}")
+    return menu_view()
+
+
+def manual_search(mem, replay_h=None):
+    try:
+        c = run_cycle(mem, replay_h=replay_h, manual=True)
+    except Exception:
+        trace("ręczne szukanie")
+        return "⚠️ Błąd podczas szukania - szczegóły w logu."
+    s = SETTINGS
+    out = ["♻️ <b>Świeże z 2 h sprawdzone ponownie.</b>" if replay_h else "🔎 <b>Szukanie zakończone.</b>",
+           f"📥 pobrano {c['items']} ofert | 📤 wysłano {c['sent']} okazji"]
+    if not c["sent"]:
+        out.append(f"Brak okazji spełniających filtry (min. {s['min_discount']}% poniżej mediany, "
+                   f"świeże ≤ {replay_h or s['fresh_h']} h).")
+    if c["no_ref"]:
+        out.append("🧮 Bez mediany (pominięto): " + html.escape(", ".join(sorted(set(c["no_ref"])))))
+    if c.get("hidden"):
+        out.append(f"🛡 Ukryto filtrem ryzyka: {c['hidden']}")
+    return "\n".join(out)
+
+
+def handle_callback(mem, cb):
+    msg = cb.get("message") or {}
+    cid = cb.get("id")
+    if str((msg.get("chat") or {}).get("id")) != str(TG_CHAT):
+        err("[MENU] ignoruję przycisk z obcego czatu")
+        tg_api("answerCallbackQuery", {"callback_query_id": cid})
+        return
+    data, mid = cb.get("data") or "m", msg.get("message_id")
+
+    def show(text, kb):
+        res = tg_api("editMessageText", {"chat_id": TG_CHAT, "message_id": mid, "text": text[:4000],
+                                          "parse_mode": "HTML", "reply_markup": kb,
+                                          "disable_web_page_preview": True})
+        if res is None or (not res.get("ok") and "not modified" not in str(res.get("description", ""))):
+            send_menu(text, kb)
+
+    if data == "close":
+        tg_api("answerCallbackQuery", {"callback_query_id": cid})
+        tg_api("deleteMessage", {"chat_id": TG_CHAT, "message_id": mid})
+    elif data in ("go", "re"):
+        tg_api("answerCallbackQuery", {"callback_query_id": cid, "text": "🔎 Szukam..."})
+        show("🔎 <b>Szukam ofert...</b> (kilkanaście sekund)", KB_BACK)
+        show(manual_search(mem, replay_h=2 if data == "re" else None),
+             kb_rows([btn("🔎 Jeszcze raz" if data == "go" else "♻️ Jeszcze raz", data), btn("⬅️ Menu", "m")]))
+    elif data == "ping":
+        last = f"{fmt_dur(time.time() - STATS['last_cycle'])} temu" if STATS["last_cycle"] else "brak"
+        tg_api("answerCallbackQuery", {"callback_query_id": cid, "text": f"🏓 Działa! Ostatni cykl: {last}",
+                                        "show_alert": True})
+    else:
+        tg_api("answerCallbackQuery", {"callback_query_id": cid})
+        show(*do_action(mem, data))
+
+
+def handle_update(mem, u):
+    if u.get("callback_query"):
+        return handle_callback(mem, u["callback_query"])
+    msg = u.get("message") or {}
+    if not msg:
+        return
+    chat = str((msg.get("chat") or {}).get("id"))
+    if chat != str(TG_CHAT):
+        err(f"[MENU] ignoruję wiadomość z obcego czatu {chat}")
+        return
+    if time.time() - int(msg.get("date") or 0) > 600:
+        return   # stara komenda z okresu, gdy bot nie działał
+    parts = (msg.get("text") or "").strip().lower().split()
+    cmd = parts[0].split("@")[0] if parts else ""
+    if cmd in ("/menu", "/start", "/help", "/pomoc"):
+        send_menu(*menu_view())
+    elif cmd == "/status":
+        send_menu(*status_view(mem))
+    elif cmd == "/ostatnie":
+        send_menu(*last_view())
+    elif cmd == "/szukaj":
+        send_menu("🔎 <b>Szukam ofert...</b>")
+        send_menu(manual_search(mem), KB_BACK)
+    elif cmd in ("/pauza", "/wznow"):
+        SETTINGS["paused"] = cmd == "/pauza"
+        mem.save()
+        send_menu("⏸ Skanowanie wstrzymane. /wznow wznawia." if SETTINGS["paused"] else "▶️ Skanowanie wznowione.",
+                  KB_BACK)
+    else:
+        send_menu("Nie znam tej komendy. Wpisz /menu.")
+
+
+def poll_updates(mem, wait_s):
+    """Czeka do wait_s sekund na komendy/przyciski (long polling) i je obsługuje."""
+    payload = {"timeout": int(wait_s), "allowed_updates": ["message", "callback_query"]}
+    if UPD_OFFSET[0] is not None:
+        payload["offset"] = UPD_OFFSET[0]
+    res = tg_api("getUpdates", payload, timeout=wait_s + 10)
+    if not res or not res.get("ok"):
+        time.sleep(min(max(wait_s, 1), 5))   # nie męcz API przy błędach
+        return
+    for u in res.get("result") or []:
+        try:
+            UPD_OFFSET[0] = u["update_id"] + 1
+            handle_update(mem, u)
+        except Exception:
+            trace("obsługa komendy z menu")
+
+
+def setup_menu():
+    """Lista komend w Telegramie + pominięcie starych (nieaktualnych) przycisków z czasu przerwy."""
+    tg_api("deleteWebhook", {"drop_pending_updates": False})
+    tg_api("setMyCommands", {"commands": [{"command": c, "description": d} for c, d in BOT_COMMANDS]})
+    res = tg_api("getUpdates", {"offset": -1, "timeout": 0})
+    try:
+        old = (res or {}).get("result") or []
+        if old:
+            UPD_OFFSET[0] = old[-1]["update_id"] + 1
+    except Exception:
+        trace("pomijanie starych aktualizacji")
 
 
 def main():
     if not TG_TOKEN or not TG_CHAT:
-        err("Brak TG_TOKEN lub TG_CHAT_ID w zmiennych środowiskowych!")
-        sys.exit(1)
+        sys.exit("Brak TG_TOKEN / TG_CHAT_ID")
     mem = Mem()
-    if STARTUP_MESSAGE:
-        tg_send(f"🤖 Bot uruchomiony ({datetime.now(TZ).strftime('%d.%m.%Y %H:%M')}, "
-                f"pamięć: {len(mem.set)} ofert)")
-    if LOOP_MINUTES > 0:
-        deadline = time.time() + LOOP_MINUTES * 60
-        while time.time() < deadline:
-            try:
-                run_cycle(mem)
-            except Exception:
-                trace("błąd w pętli głównej")
-            rem = deadline - time.time()
-            if rem <= 0:
-                break
-            time.sleep(min(INTERVAL_S, rem))
-    else:
+    loop_mode = LOOP_MINUTES > 0
+    manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+    if STARTUP_MESSAGE and (loop_mode or manual):
+        ok = tg_send(f"🤖 Bot wystartował - połączenie z Telegramem działa.\n"
+                     f"Produktów: {len(MODELS)} | pamięć: {len(mem.list)} ofert | "
+                     f"tryb: {'pętla ' + str(LOOP_MINUTES) + ' min co ~' + str(INTERVAL_S) + ' s' if loop_mode else 'jeden przebieg'}\n"
+                     f"Oferty: min. {SETTINGS['min_discount']}% poniżej mediany rynku, świeże z ostatnich "
+                     f"{SETTINGS['fresh_h']} h (created_time).\n"
+                     + ("Menu: wpisz /menu" if loop_mode else "Menu działa w trybie pętli."), html_mode=False)
+        log("Test Telegrama:", "OK" if ok else "BŁĄD - sprawdź TG_TOKEN / TG_CHAT_ID")
+    if loop_mode:
         try:
-            run_cycle(mem)
+            setup_menu()
+            send_menu(*menu_view())
         except Exception:
-            trace("błąd w uruchomieniu")
+            trace("start menu")
+    end = time.time() + LOOP_MINUTES * 60
+    next_cycle = time.time()
+    while True:
+        if time.time() >= next_cycle:
+            try:
+                if SETTINGS["paused"]:
+                    log("⏸ pauza - pomijam cykl")
+                else:
+                    run_cycle(mem)
+            except Exception:
+                trace("cykl główny")
+                mem.save()
+            if not loop_mode:
+                break
+            next_cycle = time.time() + max(15, INTERVAL_S + random.uniform(-8, 8))
+        if time.time() + 20 >= end:
+            break
+        try:
+            poll_updates(mem, max(1, min(25, next_cycle - time.time())))
+        except Exception:
+            trace("nasłuch komend")
+            time.sleep(3)
+    mem.save()
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception:
+        trace("FATAL")
