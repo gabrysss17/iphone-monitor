@@ -1,5 +1,6 @@
 import html
 import json
+import math
 import os
 import random
 import re
@@ -7,6 +8,7 @@ import statistics
 import sys
 import time
 import traceback
+import unicodedata
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,6 +50,17 @@ INTERVAL_S = _env_int("INTERVAL_S", 60)      # przerwa między cyklami w trybie 
 SESSION_TTL_S = 1200   # co ile odnawiać sesję HTTP
 COOLDOWN_S = {"OLX": 120, "Vinted": 1800}    # pauza źródła po 2 błędach z rzędu
 STARTUP_MESSAGE = True  # testowa wiadomość na Telegramie przy starcie (pętla lub ręczne uruchomienie)
+# --- odległość od domu (dopisek w powiadomieniu) ---
+HOME_NAME = "Ostrowca Św."
+HOME_LAT, HOME_LON = 50.9297, 21.3851   # Ostrowiec Świętokrzyski
+GEO_MAX_LOOKUPS_PER_CYCLE = 5           # tyle razy na cykl wolno zapytać Nominatim o nieznaną miejscowość
+# --- LEGO ---
+LEGO_QUERIES = ["lego star wars", "lego technic", "lego icons", "lego ideas", "lego harry potter", "lego nowy zestaw"]
+LEGO_MIN_SAMPLES = 3       # min. liczba INNYCH ofert tego samego zestawu i stanu, żeby policzyć medianę
+LEGO_MIN_PRICE = 150       # zestawy tańsze niż tyle zł są ignorowane
+LEGO_MIN_SAVING_ZL = 40    # oszczędność względem mediany musi wynosić min. tyle zł
+LEGO_POOL_DAYS = 21        # jak długo oferta liczy się do mediany
+LEGO_POOL_MAX = 4000       # maks. liczba cen LEGO w pamięci
 
 # ref = typowa cena wywoławcza: służy tylko jako zakres bezpieczeństwa mediany (MEDIAN_CLAMP) i filtr śmieci (floor).
 # Cena odniesienia to MEDIANA bieżących ofert (okno ostatnich POOL_MAX cen). Za mało ofert = oferta pomijana.
@@ -62,6 +75,14 @@ AIRPODS_BAD = (r"\bmax\b|jedn\w+\s+słuchawk|(?<![a-z])(lewa|prawa|lewy|prawy)(?
 # Switch: konsole po przeróbce (modchip/CFW) i wersje Lite mają inną cenę
 SWITCH_MOD = (r"cfw|cwf|picofly|przer[óo]b|modchip|mod\s?chip|atmosphere|hwfly|rp2040|tinfoil"
               r"|(?<![a-z])chip|modowan|(?<![a-z])lite(?![a-z])")
+# LEGO: podróbki/klony, mieszanki na kilogramy, części, akcesoria i zestawy niekompletne (nieporównywalne cenowo)
+LEGO_BAD = (r"mould\s?king|lepin|(?<![a-z])cada(?![a-z])|sembo|sluban|(?<![a-z])cobi(?![a-z])|blocki|banbao|xingbao"
+            r"|qman|keeppley|kompatybil|zamiennik|replika|imitacj|(?<![a-z])klon(?![a-z])|nie\s?lego|typu lego|jak lego"
+            r"|(?<![a-z])moc(?![a-z])|(?<![a-z])mi[xk]s?(?![a-z])|(?<![a-z])kg(?![a-z])|kilo|luzem|hurt|bulk|sortowan"
+            r"|minifigurk|ludzik|instrukcj|kalendarz|gra planszowa|magnes|brelok|breloczek|naklejk|puste pude|samo pude"
+            r"|pude[łl]ko po|organizer|niekompletn|uzupe[łl]nij|brak\w*\s+(\w+\s+)?(element|klock|figur)"
+            r"|bez\s+(instrukcji|pude[łl]ka|figurek|naklejek)|(?<![a-z])elementy(?![a-z])|ksi[ąa][żz]k|czasopism|gazet"
+            r"|zegarek|plecak|pi[óo]rnik|poduszk")
 MODELS = [
     {"name": "iPhone 13", "query": "iphone 13", "inc": [PH, r"(?<!\d)13(?!\d)"],
      "exc": NOT_PRO, "ref": 750, "gb": 128, "bat": True, "junk": True},
@@ -109,6 +130,10 @@ MODELS = [
      "exc": AIRPODS_BAD + r"|(?<!\d)2(?!\d)|pro\s*2|(?<!\d)1(?!\d)",
      "ref": 650, "floor": 0.70, "suspect": 0.75, "median": False, "static_ok": True, "audio": True,
      "gb": None, "bat": False, "junk": True},
+    # --- LEGO: cena odniesienia = mediana innych ofert tego samego numeru zestawu i stanu (nowe/używane) ---
+    {"name": "LEGO", "query": LEGO_QUERIES[0], "queries": LEGO_QUERIES, "lego": True,
+     "inc": [r"lego"], "exc": LEGO_BAD, "ref": None, "floor": 0.30, "soft_ok": True,
+     "gb": None, "bat": False, "junk": False},
 ]
 
 # Twarda czarna lista (regex, bez rozróżniania wielkości liter) - tytuł + opis. ZAWSZE odrzuca.
@@ -234,10 +259,110 @@ def ago(ts, now):
     return f" ({mins // 60} h {mins % 60} min temu)"
 
 
+# ============================ ODLEGŁOŚĆ OD DOMU ============================
+# Współrzędne: 1) z danych ogłoszenia OLX, 2) z tabeli miast poniżej, 3) z Nominatim (OpenStreetMap,
+# wynik zapamiętany w seen.json; max GEO_MAX_LOOKUPS_PER_CYCLE zapytań na cykl). Brak danych = "n/d".
+GEO_CACHE = {}               # "miasto|region" -> [lat, lon] albo None (miejscowość nieznana)
+GEO = {"budget": 0}          # ile zapytań do Nominatim zostało w bieżącym cyklu
+GEO_CACHE_MAX = 2000
+_CITIES = {
+    "Warszawa": (52.2297, 21.0122), "Kraków": (50.0647, 19.9450), "Łódź": (51.7592, 19.4560),
+    "Wrocław": (51.1079, 17.0385), "Poznań": (52.4064, 16.9252), "Gdańsk": (54.3520, 18.6466),
+    "Szczecin": (53.4285, 14.5528), "Bydgoszcz": (53.1235, 18.0084), "Lublin": (51.2465, 22.5684),
+    "Białystok": (53.1325, 23.1688), "Katowice": (50.2649, 19.0238), "Gdynia": (54.5189, 18.5305),
+    "Częstochowa": (50.7964, 19.1200), "Radom": (51.4027, 21.1471), "Toruń": (53.0138, 18.5984),
+    "Kielce": (50.8661, 20.6286), "Rzeszów": (50.0412, 21.9991), "Gliwice": (50.2945, 18.6714),
+    "Zabrze": (50.3249, 18.7857), "Olsztyn": (53.7784, 20.4801), "Bielsko-Biała": (49.8224, 19.0584),
+    "Bytom": (50.3484, 18.9157), "Zielona Góra": (51.9356, 15.5062), "Rybnik": (50.0971, 18.5463),
+    "Ruda Śląska": (50.2558, 18.8556), "Opole": (50.6751, 17.9213), "Tychy": (50.1360, 18.9660),
+    "Gorzów Wielkopolski": (52.7368, 15.2288), "Płock": (52.5463, 19.7065), "Elbląg": (54.1522, 19.4088),
+    "Wałbrzych": (50.7714, 16.2845), "Tarnów": (50.0121, 20.9858), "Chorzów": (50.2975, 18.9545),
+    "Koszalin": (54.1943, 16.1715), "Kalisz": (51.7611, 18.0910), "Legnica": (51.2070, 16.1553),
+    "Grudziądz": (53.4837, 18.7536), "Słupsk": (54.4641, 17.0285), "Jaworzno": (50.2051, 19.2755),
+    "Nowy Sącz": (49.6249, 20.6971), "Jelenia Góra": (50.9044, 15.7194), "Siedlce": (52.1676, 22.2901),
+    "Piotrków Trybunalski": (51.4054, 19.7032), "Konin": (52.2230, 18.2512), "Piła": (53.1510, 16.7380),
+    "Inowrocław": (52.7978, 18.2630), "Lubin": (51.4009, 16.2017), "Ostrowiec Świętokrzyski": (50.9297, 21.3851),
+    "Stalowa Wola": (50.5820, 22.0530), "Mielec": (50.2870, 21.4240), "Przemyśl": (49.7838, 22.7678),
+    "Zamość": (50.7231, 23.2520), "Chełm": (51.1431, 23.4716), "Tarnobrzeg": (50.5731, 21.6790),
+    "Sandomierz": (50.6826, 21.7494), "Starachowice": (51.0386, 21.0710), "Skarżysko-Kamienna": (51.1146, 20.8691),
+    "Opatów": (50.8076, 21.4249), "Busko-Zdrój": (50.4707, 20.7186), "Końskie": (51.1910, 20.4130),
+    "Pińczów": (50.5200, 20.5233), "Staszów": (50.5636, 21.1693), "Kraśnik": (50.9240, 22.2210),
+    "Puławy": (51.4166, 21.9696), "Ostrołęka": (53.0842, 21.5740), "Łomża": (53.1781, 22.0590),
+    "Suwałki": (54.1118, 22.9309), "Krosno": (49.6886, 21.7706), "Jasło": (49.7449, 21.4718),
+    "Dębica": (50.0514, 21.4115), "Sanok": (49.5560, 22.2050), "Biała Podlaska": (52.0325, 23.1164),
+    "Świdnik": (51.2181, 22.6963), "Zakopane": (49.2992, 19.9496), "Gniezno": (52.5348, 17.5826),
+    "Sosnowiec": (50.2863, 19.1041), "Dąbrowa Górnicza": (50.3217, 19.1949), "Racibórz": (50.0919, 18.2194),
+    "Kołobrzeg": (54.1759, 15.5834), "Skierniewice": (51.9545, 20.1585), "Ostrów Wielkopolski": (51.6550, 17.8060),
+    "Leszno": (51.8418, 16.5749), "Tomaszów Mazowiecki": (51.5310, 20.0087), "Nowy Targ": (49.4789, 20.0316),
+    "Olkusz": (50.2813, 19.5663), "Oświęcim": (50.0344, 19.2098), "Wieliczka": (49.9871, 20.0645),
+    "Bochnia": (49.9688, 20.4306), "Jędrzejów": (50.6430, 20.3040), "Włoszczowa": (50.8520, 19.9700),
+    "Radomsko": (51.0675, 19.4422), "Kutno": (52.2300, 19.3640), "Włocławek": (52.6483, 19.0677),
+    "Pruszków": (52.1700, 20.8120), "Piaseczno": (52.0730, 21.0230), "Otwock": (52.1050, 21.2610),
+    "Jarosław": (50.0160, 22.6780), "Łańcut": (50.0690, 22.2290), "Kozienice": (51.5850, 21.5530),
+    "Szydłowiec": (51.2290, 20.8630), "Pionki": (51.4700, 21.4470), "Puszczykowo": (52.2830, 16.8530),
+}
+
+
+def _norm(s):
+    s = (s or "").lower().replace("ł", "l")
+    s = "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
+CITY_COORDS = {_norm(k): v for k, v in _CITIES.items()}
+
+
+def haversine_km(lat1, lon1, lat2, lon2):
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    a = (math.sin((p2 - p1) / 2) ** 2
+         + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lon2 - lon1) / 2) ** 2)
+    return 2 * 6371.0088 * math.asin(math.sqrt(a))
+
+
+def geocode(city, region):
+    key = f"{_norm(city)}|{_norm(region)}"
+    if key in GEO_CACHE:
+        v = GEO_CACHE[key]
+        return tuple(v) if v else None
+    if GEO["budget"] <= 0:
+        return None
+    GEO["budget"] -= 1
+    try:
+        time.sleep(1.1)   # zasady Nominatim: max 1 zapytanie na sekundę
+        r = cr.get("https://nominatim.openstreetmap.org/search",
+                   params={"q": ", ".join(x for x in (city, region, "Polska") if x), "format": "jsonv2",
+                           "limit": 1, "countrycodes": "pl"},
+                   headers={"User-Agent": "FlipFoxBot/1.0 (osobisty monitor ogloszen)"}, timeout=8)
+        if r.status_code == 200:
+            data = r.json()
+            if data:
+                GEO_CACHE[key] = [float(data[0]["lat"]), float(data[0]["lon"])]
+                return tuple(GEO_CACHE[key])
+            GEO_CACHE[key] = None   # miejscowość nieznana - nie pytaj ponownie
+    except Exception:
+        trace(f"geokodowanie {city}")
+    return None
+
+
+def distance_km(it):
+    """Odległość w linii prostej od domu (HOME_*). None = brak danych o lokalizacji."""
+    try:
+        lat, lon = float(it.get("lat")), float(it.get("lon"))
+        if 48.5 <= lat <= 55.5 and 13.5 <= lon <= 24.5:
+            return haversine_km(HOME_LAT, HOME_LON, lat, lon)
+    except (TypeError, ValueError):
+        pass
+    city = it.get("city")
+    if not city:
+        return None
+    c = CITY_COORDS.get(_norm(city)) or geocode(city, it.get("region"))
+    return haversine_km(HOME_LAT, HOME_LON, c[0], c[1]) if c else None
+
+
 # ============================ POBIERANIE ============================
-def fetch_olx(s, m):
+def fetch_olx(s, m, q=None):
     r = get(s, "https://www.olx.pl/api/v1/offers/", params={
-        "offset": 0, "limit": 40, "query": m["query"], "sort_by": "created_at:desc"},
+        "offset": 0, "limit": 40, "query": q or m["query"], "sort_by": "created_at:desc"},
         headers={"Accept": "application/json", "Referer": "https://www.olx.pl/"})
     if r is None:
         return None
@@ -261,6 +386,8 @@ def fetch_olx(s, m):
             except (TypeError, ValueError):
                 price = None
             city = ((o.get("location") or {}).get("city") or {}).get("name")
+            region = ((o.get("location") or {}).get("region") or {}).get("name")
+            mp = o.get("map") or {}
             rock = (o.get("delivery") or {}).get("rock")
             courier = (o.get("contact") or {}).get("courier")
             if isinstance(rock, dict):
@@ -274,7 +401,8 @@ def fetch_olx(s, m):
             user = o.get("user") or {}
             out.append({"src": "OLX", "id": f"olx:{o['id']}", "title": o.get("title") or "",
                         "desc": clean(o.get("description")), "price": price, "state": state,
-                        "url": o.get("url"), "ts": created, "city": city,
+                        "url": o.get("url"), "ts": created, "city": city, "region": region,
+                        "lat": mp.get("lat"), "lon": mp.get("lon"),
                         "user_id": user.get("id"), "user_created": to_ts(user.get("created")),
                         "olx_delivery": dlv})
         except Exception:
@@ -282,9 +410,9 @@ def fetch_olx(s, m):
     return out
 
 
-def fetch_vinted(s, m):
+def fetch_vinted(s, m, q=None):
     r = get(s, "https://www.vinted.pl/api/v2/catalog/items", refresh=vinted_refresh,
-            params={"search_text": m["query"], "order": "newest_first", "per_page": 30, "page": 1},
+            params={"search_text": q or m["query"], "order": "newest_first", "per_page": 30, "page": 1},
             headers={"Accept": "application/json, text/plain, */*",
                      "Referer": "https://www.vinted.pl/catalog"})
     if r is None:
@@ -411,6 +539,83 @@ def zone(price, ref, m):
     if r < pct(m, "suspect"):
         return "suspect"
     return "big" if r <= 1 - BIG_DISCOUNT_PCT / 100 else "deal"
+
+
+# ======================= LEGO: CENA Z MEDIANY TEGO SAMEGO ZESTAWU =======================
+# Zestawy LEGO różnią się ceną o rzędy wielkości, więc cena odniesienia to mediana INNYCH ofert tego samego
+# numeru zestawu i tego samego stanu (nowe/używane). Brak numeru w tytule albo za mało ofert = pomijamy.
+LEGO_NO_RE = re.compile(
+    r"(?<![\d.,/-])(\d{4,5})(?![\d.,/%-]|\s?(?:zł|zl|pln|szt|el\b|elem|cz[ęe]ś|kg|gb|g\b|cm|mm|ml|lat))", re.I)
+LEGO_POOL = {}   # (źródło, nr zestawu, stan) -> {id oferty: [cena, czas]}; zapisywane w seen.json
+
+
+def lego_set_no(it):
+    """Numer zestawu z tytułu; None, gdy brak albo jest niejednoznaczny (kilka numerów, np. dwa zestawy)."""
+    found = set()
+    for mo in LEGO_NO_RE.finditer(it.get("title") or ""):
+        s = mo.group(1)
+        if len(s) == 4 and 1990 <= int(s) <= 2035:   # rok, nie numer zestawu
+            continue
+        found.add(s)
+    return found.pop() if len(found) == 1 else None
+
+
+def lego_cond(it):
+    return it.get("state") if it.get("state") in ("new", "used") else "?"
+
+
+def lego_pool_add(m, src, items):
+    t = time.time()
+    for it in items:
+        try:
+            p, sn = it.get("price"), lego_set_no(it)
+            if sn and p and p >= 30 and passes_text(it, m):
+                LEGO_POOL.setdefault((src, sn, lego_cond(it)), {})[it["id"]] = [p, t]
+        except Exception:
+            trace("pula cen LEGO")
+
+
+def lego_ref(it):
+    """(mediana innych ofert tego zestawu, ich liczba, 'zestaw') albo None, gdy za mało danych."""
+    sn = lego_set_no(it)
+    if not sn:
+        return None
+    cond = lego_cond(it)
+    others = [v[0] for i, v in (LEGO_POOL.get((it["src"], sn, cond)) or {}).items() if i != it["id"]]
+    if len(others) < LEGO_MIN_SAMPLES:
+        return None
+    it["set_no"] = sn
+    it["ref_label"] = f"zestaw {sn} ({ {'new': 'nowe', 'used': 'używane'}.get(cond, 'stan nieznany') })"
+    return statistics.median(others), len(others), "zestaw"
+
+
+def lego_pool_prune():
+    cutoff = time.time() - LEGO_POOL_DAYS * 86400
+    for k in list(LEGO_POOL):
+        pool = LEGO_POOL[k]
+        for i in [i for i, v in pool.items() if v[1] < cutoff]:
+            del pool[i]
+    total = sum(len(v) for v in LEGO_POOL.values())
+    if total > LEGO_POOL_MAX:
+        for _, k, i in sorted((v[1], k, i) for k, pool in LEGO_POOL.items() for i, v in pool.items())[:total - LEGO_POOL_MAX]:
+            LEGO_POOL[k].pop(i, None)
+    for k in [k for k, v in LEGO_POOL.items() if not v]:
+        del LEGO_POOL[k]
+
+
+def lego_dump():
+    lego_pool_prune()
+    return {"|".join(k): v for k, v in LEGO_POOL.items()}
+
+
+def lego_load(d):
+    if not isinstance(d, dict):
+        return
+    for key, pool in d.items():
+        parts = key.split("|")
+        if len(parts) == 3 and isinstance(pool, dict):
+            LEGO_POOL[tuple(parts)] = {i: v for i, v in pool.items()
+                                       if isinstance(v, list) and len(v) == 2 and all(isinstance(x, (int, float)) for x in v)}
 
 
 # ========================= RISK SCORE (tylko OLX) =========================
@@ -607,10 +812,20 @@ def build_message(it, m, ref, z, now):
     }
     ts = it.get("ts")
     when = ts.astimezone(TZ).strftime("%d.%m.%Y %H:%M") if ts else "brak daty"
-    basis = f"mediana z {it['ref_n']} ofert" if it.get("ref_kind") == "mediana" else "typowa cena (stała)"
+    if it.get("ref_label"):
+        basis = f"mediana {it['ref_n']} ofert: {it['ref_label']}"
+    elif it.get("ref_kind") == "mediana":
+        basis = f"mediana z {it['ref_n']} ofert"
+    else:
+        basis = "typowa cena (stała)"
     lines = [f"{heads.get(z, '📌 OFERTA')}: <b>{html.escape(it.get('title') or '')}</b>",
              f"💰 <b>{price:.0f} zł</b> ({diff:+d}% vs {basis} ~{round(ref, -1):.0f} zł)",
              f"🏷 {m['name']} | {it.get('src')}" + (f" | {html.escape(it['city'])}" if it.get("city") else "")]
+    km = it.get("km")
+    if km is not None:
+        lines.append(f"📍 {html.escape(it.get('city') or '?')} - ok. {km:.0f} km od {HOME_NAME} (w linii prostej)")
+    elif it.get("city"):
+        lines.append(f"📍 {html.escape(it['city'])} - odległość od {HOME_NAME}: n/d")
     state = {"new": "Nowe", "used": "Używane"}.get(it.get("state"))
     if state:
         lines.append(f"📦 stan: {state}")
@@ -643,6 +858,13 @@ def notify(it, m, ref, z, now):
 
 
 # ============================ PAMIĘĆ ============================
+def load_geo(d):
+    if isinstance(d, dict):
+        for k, v in d.items():
+            if v is None or (isinstance(v, list) and len(v) == 2):
+                GEO_CACHE[k] = v
+
+
 def apply_settings():
     global DEAL_PCT
     DEAL_PCT = 1 - SETTINGS["min_discount"] / 100
@@ -675,6 +897,8 @@ class Mem:
                 if isinstance(data, dict):      # nowy format: {"seen": [...], "settings": {...}}
                     self.list = list(data.get("seen") or [])
                     load_settings(data.get("settings"))
+                    load_geo(data.get("geo"))
+                    lego_load(data.get("lego"))
                 else:                           # stary format: sama lista
                     self.list = list(data)
             except Exception:
@@ -690,7 +914,9 @@ class Mem:
 
     def save(self):
         try:
-            SEEN_FILE.write_text(json.dumps({"seen": self.list[-SEEN_MAX:], "settings": SETTINGS}))
+            SEEN_FILE.write_text(json.dumps({
+                "seen": self.list[-SEEN_MAX:], "settings": SETTINGS,
+                "geo": dict(list(GEO_CACHE.items())[-GEO_CACHE_MAX:]), "lego": lego_dump()}))
         except Exception:
             trace("zapis seen.json")
 
@@ -714,7 +940,6 @@ def get_session(name):
 
 
 def handle_item(mem, sess, enrich, m, mref, it, now, fresh_h, counters, replay=False):
-    ref, ref_n, kind = mref
     iid = it["id"]
     if iid in mem.set and not replay:
         return
@@ -725,9 +950,19 @@ def handle_item(mem, sess, enrich, m, mref, it, now, fresh_h, counters, replay=F
     if ts and (now - ts).total_seconds() > fresh_h * 3600:
         mem.mark(iid)
         return
+    if m.get("lego"):
+        mref = lego_ref(it)
+        if mref is None:
+            # brak numeru zestawu lub za mało ofert do mediany: pomijamy, oferta wróci do oceny, gdy pula cen urośnie
+            counters["lego_nodata"] = counters.get("lego_nodata", 0) + 1
+            return
+    ref, ref_n, kind = mref
     z = zone(it.get("price"), ref, m)
     if not z:
         mem.mark(iid)
+        return
+    if m.get("lego") and (it["price"] < LEGO_MIN_PRICE or ref - it["price"] < LEGO_MIN_SAVING_ZL):
+        mem.mark(iid)   # tani zestaw albo zbyt mała oszczędność w złotówkach
         return
     if counters["sent"] >= MAX_SEND_PER_CYCLE:
         return   # nie oznaczamy jako widziane - zostanie wysłane w następnym cyklu
@@ -748,6 +983,11 @@ def handle_item(mem, sess, enrich, m, mref, it, now, fresh_h, counters, replay=F
         mem.mark(iid)
         counters["hidden"] = counters.get("hidden", 0) + 1
         return
+    try:
+        it["km"] = distance_km(it)
+    except Exception:
+        trace(f"odległość dla {iid}")
+        it["km"] = None
     if notify(it, m, ref, z, now):
         counters["sent"] += 1
         mem.mark(iid)
@@ -755,7 +995,7 @@ def handle_item(mem, sess, enrich, m, mref, it, now, fresh_h, counters, replay=F
             STATS["sent_total"] += 1
             STATS["recent"].append({
                 "title": it.get("title") or "", "price": float(it["price"]), "url": it.get("url") or "",
-                "diff": round((it["price"] / ref - 1) * 100), "model": m["name"],
+                "diff": round((it["price"] / ref - 1) * 100), "model": m["name"], "km": it.get("km"),
                 "risk": it["risk"]["score"] if it.get("risk") else None,
                 "when": datetime.now(TZ).strftime("%H:%M")})
         except Exception:
@@ -769,12 +1009,44 @@ def handle_item(mem, sess, enrich, m, mref, it, now, fresh_h, counters, replay=F
         mem.mark(iid)
 
 
+def process_query(mem, name, fetch, enrich, sess, m, q, now, fresh_h, counters, replay):
+    """Pobiera jedno zapytanie i obsługuje oferty. Zwraca True, gdy pobranie się udało."""
+    try:
+        items = fetch(sess, m, q)
+    except Exception:
+        trace(f"pobieranie {name}/{m['name']}")
+        return False
+    if items is None:
+        return False
+    counters["items"] += len(items)
+    try:
+        if m.get("lego"):
+            lego_pool_add(m, name, items)
+            mref = (None, 0, "zestaw")      # cena odniesienia liczona osobno dla każdej oferty (nr zestawu)
+        else:
+            mref = market_ref(m, name, items)
+    except Exception:
+        trace(f"mediana {m['name']}")
+        mref = None
+    if mref is None:
+        # brak danych o cenie rynkowej: pomijamy (oferty NIE są oznaczane jako widziane)
+        counters["no_ref"].append(m["name"])
+        return True
+    for it in items:
+        try:
+            handle_item(mem, sess, enrich, m, mref, it, now, fresh_h, counters, replay=replay)
+        except Exception:
+            trace(f"oferta {it.get('id')} ({m['name']})")
+    return True
+
+
 def run_cycle(mem, replay_h=None, manual=False):
     """Jeden cykl pobierania. replay_h = sprawdź ponownie świeże oferty z X h (ignoruje pamięć)."""
     t0 = time.time()
     now = datetime.now(timezone.utc)
     fresh_h = replay_h or (FIRST_RUN_FRESH_H if mem.cold else SETTINGS["fresh_h"])
-    counters = {"sent": 0, "items": 0, "no_ref": [], "hidden": 0}
+    counters = {"sent": 0, "items": 0, "no_ref": [], "hidden": 0, "lego_nodata": 0}
+    GEO["budget"] = GEO_MAX_LOOKUPS_PER_CYCLE
     sources = []
     if SETTINGS["olx"]:
         sources.append(("OLX", fetch_olx, None))
@@ -788,51 +1060,36 @@ def run_cycle(mem, replay_h=None, manual=False):
         except Exception:
             trace(f"sesja {name}")
             continue
-        fails = 0
+        fails, stop = 0, False
         for m in MODELS:
+            if stop:
+                break
             if m["name"] in SETTINGS["disabled"]:
                 continue
-            if time.time() - t0 > CYCLE_BUDGET_S:
-                err("Limit czasu cyklu - reszta w następnym")
-                break
-            if fails >= 2:
-                COOL[name] = time.time() + COOLDOWN_S.get(name, 600)
-                SESS.pop(name, None)
-                err(f"{name}: 2 błędy z rzędu - pauza {COOLDOWN_S.get(name, 600)} s")
-                break
-            jitter()
-            try:
-                items = fetch(sess, m)
-            except Exception:
-                trace(f"pobieranie {name}/{m['name']}")
-                fails += 1
-                continue
-            if items is None:
-                fails += 1
-                continue
-            fails = 0
-            counters["items"] += len(items)
-            try:
-                mref = market_ref(m, name, items)
-            except Exception:
-                trace(f"mediana {m['name']}")
-                mref = None
-            if mref is None:
-                # brak danych o cenie rynkowej: pomijamy (oferty NIE są oznaczane jako widziane)
-                counters["no_ref"].append(f"{m['name']}")
-                continue
-            for it in items:
-                try:
-                    handle_item(mem, sess, enrich, m, mref, it, now, fresh_h, counters, replay=bool(replay_h))
-                except Exception:
-                    trace(f"oferta {it.get('id')} ({m['name']})")
+            for q in (m.get("queries") or [m["query"]]):
+                if time.time() - t0 > CYCLE_BUDGET_S:
+                    err("Limit czasu cyklu - reszta w następnym")
+                    stop = True
+                    break
+                if fails >= 2:
+                    COOL[name] = time.time() + COOLDOWN_S.get(name, 600)
+                    SESS.pop(name, None)
+                    err(f"{name}: 2 błędy z rzędu - pauza {COOLDOWN_S.get(name, 600)} s")
+                    stop = True
+                    break
+                jitter()
+                if process_query(mem, name, fetch, enrich, sess, m, q, now, fresh_h, counters, bool(replay_h)):
+                    fails = 0
+                else:
+                    fails += 1
     mem.cold = False
     mem.save()
     STATS.update(cycles=STATS["cycles"] + 1, last_cycle=time.time(), last_dur=time.time() - t0,
                  last_items=counters["items"], no_ref=sorted(set(counters["no_ref"])))
     skipped = f" | bez mediany (pominięto): {', '.join(sorted(set(counters['no_ref'])))}" if counters["no_ref"] else ""
+    lego = f" | LEGO bez danych: {counters['lego_nodata']}" if counters["lego_nodata"] else ""
     log(f"[{datetime.now(TZ):%H:%M:%S}] cykl{' (ręczny)' if manual else ''}: pobrano={counters['items']} "
-        f"wysłano={counters['sent']} pamięć={len(mem.list)} t={time.time() - t0:.0f}s{skipped}")
+        f"wysłano={counters['sent']} pamięć={len(mem.list)} t={time.time() - t0:.0f}s{skipped}{lego}")
     return counters
 
 
@@ -929,6 +1186,7 @@ def status_view(mem):
         lines.append("🔁 ostatni cykl: jeszcze nie było")
     lines += [f"📤 okazji wysłanych od startu: {STATS['sent_total']}",
               f"🧠 pamięć: {len(mem.list)} ofert",
+              f"🧱 LEGO: {len(LEGO_POOL)} zestawów, {sum(len(v) for v in LEGO_POOL.values())} cen w puli",
               "🌐 " + " | ".join([src("OLX", "olx"), src("Vinted", "vinted")]),
               f"⚙️ min. zniżka {s['min_discount']}% | świeżość {s['fresh_h']} h | produkty {active}/{len(MODELS)} "
               f"| ryzyko: {risk_label(s['risk_hide'])}"]
@@ -948,8 +1206,9 @@ def last_view():
     lines = ["📋 <b>Ostatnie okazje</b> (od najnowszej)"]
     for r in rec:
         risk = f"{r['risk']}/100" if r["risk"] is not None else "n/d"
+        km_txt = f" | {r['km']:.0f} km" if r.get("km") is not None else ""
         lines.append(f"• {r['when']} <b>{r['price']:.0f} zł</b> ({r['diff']:+d}%) {html.escape(r['title'][:45])} "
-                     f"| ryzyko {risk}\n  {html.escape(r['url'])}")
+                     f"| ryzyko {risk}{km_txt}\n  {html.escape(r['url'])}")
     return "\n".join(lines), KB_BACK
 
 
